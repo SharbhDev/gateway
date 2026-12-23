@@ -852,3 +852,218 @@ fn cli_keygen_writes_0600_seed_refuses_overwrite_and_loads_in_check() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+async fn raw_http_request(addr: SocketAddr, req: &str) -> String {
+    let mut stream = tokio::net::TcpStream::connect(addr)
+        .await
+        .unwrap_or_else(|e| panic!("connect {addr}: {e}"));
+    stream
+        .write_all(req.as_bytes())
+        .await
+        .unwrap_or_else(|e| panic!("write req: {e}"));
+    let mut buf = Vec::new();
+    let _ = stream.read_to_end(&mut buf).await;
+    String::from_utf8_lossy(&buf).into_owned()
+}
+
+use std::net::SocketAddr;
+
+#[tokio::test]
+async fn server_readyz_models_methods_usage_cache_billing_and_graceful_shutdown() {
+    use gateway::billing::PackCaps;
+    use gateway::canary::CanaryProbeRecord;
+    use gateway::server::serve_on_listener_with_shutdown;
+
+    let up_listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .unwrap_or_else(|e| panic!("bind mock upstream: {e}"));
+    let up_addr = up_listener
+        .local_addr()
+        .unwrap_or_else(|e| panic!("upstream addr: {e}"));
+    let up_srv = tokio::spawn(async move {
+        for _ in 0..2 {
+            let Ok((mut tcp, _)) = up_listener.accept().await else {
+                break;
+            };
+            let mut buf = vec![0u8; 8192];
+            let n = tcp.read(&mut buf).await.unwrap_or(0);
+            let req = String::from_utf8_lossy(&buf[..n]);
+            let body = if req.starts_with("GET /v1/models ") {
+                r#"{"object":"list","data":[{"id":"demo-model"}]}"#
+            } else {
+                r#"{"id":"cmpl-1","choices":[{"message":{"content":"ok"}}],"usage":{"prompt_tokens":2000,"completion_tokens":500,"prompt_tokens_details":{"cached_tokens":1000}}}"#
+            };
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = tcp.write_all(resp.as_bytes()).await;
+        }
+    });
+
+    let sk = SigningKey::from_bytes(&[0x42u8; 32]);
+    let mut keys = BTreeMap::new();
+    keys.insert("gw-h".to_owned(), key_hex(&sk));
+    let mut tenants = TenantRegistry::new();
+    tenants.register_key(
+        "t-pack",
+        "srx_gw_pack_tok",
+        GatewayMode::Pack,
+        RiskTier::Vetted,
+        "dpa-h",
+    );
+    let mut key_shards = UpstreamKeyShards::new();
+    key_shards.insert(RiskTier::Vetted, "upstream-vetted-key".to_owned());
+
+    let cfg = Arc::new(GatewayConfig {
+        upstream_base_url: format!("http://{up_addr}"),
+        upstream_provider: "mock-up".to_owned(),
+        signing_key_id: "gw-h".to_owned(),
+        signing_key: sk,
+        hmac_secret: Zeroizing::new(b"0123456789abcdef-hmac".to_vec()),
+        tenants,
+        key_shards,
+        metered: MeteredLedger::new(),
+        pack: PackLedger::new(PackCaps::default()),
+        health: HostHealthRegistry::new(),
+        in_price_per_mtok_micros: 1_000_000,
+        out_price_per_mtok_micros: 2_000_000,
+    });
+    let health = cfg.health.clone();
+
+    let gw_listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .unwrap_or_else(|e| panic!("bind gateway: {e}"));
+    let gw_addr = gw_listener
+        .local_addr()
+        .unwrap_or_else(|e| panic!("gw addr: {e}"));
+    let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+    let gw_task = tokio::spawn(serve_on_listener_with_shutdown(
+        gw_listener,
+        cfg,
+        async move {
+            let _ = rx.await;
+        },
+    ));
+
+    // 1. /readyz returns 200 OK while healthy.
+    let ready_ok = raw_http_request(
+        gw_addr,
+        "GET /readyz HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+    )
+    .await;
+    assert!(
+        ready_ok.starts_with("HTTP/1.1 200 "),
+        "ready_ok: {ready_ok}"
+    );
+    assert!(ready_ok.contains("\"ready\":true"));
+
+    // 2. Method enforcement returns 405 with Allow header.
+    let health_post = raw_http_request(
+        gw_addr,
+        "POST /healthz HTTP/1.1\r\nHost: localhost\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+    )
+    .await;
+    assert!(health_post.starts_with("HTTP/1.1 405 "));
+    assert!(health_post.to_ascii_lowercase().contains("allow: get"));
+
+    let chat_get = raw_http_request(
+        gw_addr,
+        "GET /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+    )
+    .await;
+    assert!(chat_get.starts_with("HTTP/1.1 405 "));
+    assert!(chat_get.to_ascii_lowercase().contains("allow: post"));
+
+    // 3. GET /v1/models enforces auth (401), cookie rejection (400), and proxies (200).
+    let models_unauth = raw_http_request(
+        gw_addr,
+        "GET /v1/models HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+    )
+    .await;
+    assert!(models_unauth.starts_with("HTTP/1.1 401 "));
+
+    let models_cookie = raw_http_request(
+        gw_addr,
+        "GET /v1/models HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer srx_gw_pack_tok\r\nCookie: sid=bad\r\nConnection: close\r\n\r\n",
+    )
+    .await;
+    assert!(models_cookie.starts_with("HTTP/1.1 400 "));
+
+    let models_ok = raw_http_request(
+        gw_addr,
+        "GET /v1/models HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer srx_gw_pack_tok\r\nConnection: close\r\n\r\n",
+    )
+    .await;
+    assert!(
+        models_ok.starts_with("HTTP/1.1 200 "),
+        "models_ok: {models_ok}"
+    );
+    assert!(
+        models_ok
+            .to_ascii_lowercase()
+            .contains("x-srx-upstream-provider: mock-up")
+    );
+    assert!(
+        models_ok
+            .to_ascii_lowercase()
+            .contains("x-srx-zdr-assurance: contractual_dpa_pinned")
+    );
+    assert!(models_ok.contains("demo-model"));
+
+    // 4. POST /v1/chat/completions uses usage.cached_tokens + off_peak_batch weighting (100 + 700 = 800).
+    let req_body = r#"{"model":"demo-model","messages":[{"role":"user","content":"hi"}]}"#;
+    let chat_req = format!(
+        "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer srx_gw_pack_tok\r\nx-srx-work-class: off_peak_batch\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{req_body}",
+        req_body.len()
+    );
+    let chat_ok = raw_http_request(gw_addr, &chat_req).await;
+    assert!(chat_ok.starts_with("HTTP/1.1 200 "), "chat_ok: {chat_ok}");
+    assert!(
+        chat_ok
+            .to_ascii_lowercase()
+            .contains("x-srx-cost-micros: 800"),
+        "expected cost 800 in: {chat_ok}"
+    );
+    let att_line = chat_ok
+        .lines()
+        .find(|l| {
+            l.to_ascii_lowercase()
+                .starts_with("x-srx-route-attestation:")
+        })
+        .and_then(|l| l.split_once(':').map(|(_, v)| v.trim()))
+        .unwrap_or_else(|| panic!("missing attestation header: {chat_ok}"));
+    let verified = verify_route_attestation_header(att_line, &keys, &BTreeSet::new(), None)
+        .unwrap_or_else(|e| panic!("verify att: {e}"));
+    assert_eq!(verified.payload.cache_hit_tokens, 1_000);
+    assert_eq!(verified.payload.cost_micros, 800);
+
+    // 5. Quarantine flips /readyz to 503 Service Unavailable.
+    health.record_probe(&CanaryProbeRecord {
+        upstream_provider: "mock-up".to_owned(),
+        model_id: "demo-model".to_owned(),
+        probe_id: "p1".to_owned(),
+        verdict: CanaryProbeVerdict::QuantizationDegraded,
+        expected_sha256: "a".repeat(64),
+        actual_sha256: "b".repeat(64),
+        checked_utc_secs: 1_800_000_000,
+    });
+    let ready_bad = raw_http_request(
+        gw_addr,
+        "GET /readyz HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+    )
+    .await;
+    assert!(
+        ready_bad.starts_with("HTTP/1.1 503 "),
+        "ready_bad: {ready_bad}"
+    );
+    assert!(ready_bad.contains("\"ready\":false"));
+
+    // 6. Graceful shutdown exits cleanly.
+    let _ = tx.send(());
+    let serve_res = gw_task
+        .await
+        .unwrap_or_else(|e| panic!("join gateway task: {e}"));
+    assert!(serve_res.is_ok(), "unexpected serve error: {serve_res:?}");
+    let _ = up_srv.await;
+}

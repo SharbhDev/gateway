@@ -7,7 +7,7 @@ use gateway::canary::CanaryProbeVerdict;
 use gateway::config::{
     generate_signing_key_file, load_gateway_config, load_gateway_runtime, verifying_key_hex,
 };
-use gateway::server::{run_canary_probe_once, serve_tcp, spawn_canary_scheduler};
+use gateway::server::{run_canary_probe_once, serve_tcp_with_shutdown, spawn_canary_scheduler};
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::Arc;
@@ -36,6 +36,22 @@ fn parse_config_arg(args: &mut impl Iterator<Item = String>) -> Result<PathBuf, 
         }
     }
     config_path.ok_or_else(|| "--config is required".to_owned())
+}
+
+async fn shutdown_signal() {
+    #[cfg(unix)]
+    {
+        if let Ok(mut term) =
+            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+        {
+            tokio::select! {
+                _ = tokio::signal::ctrl_c() => {}
+                _ = term.recv() => {}
+            }
+            return;
+        }
+    }
+    let _ = tokio::signal::ctrl_c().await;
 }
 
 #[tokio::main]
@@ -68,13 +84,19 @@ async fn main() -> ExitCode {
             let key_id = cfg.signing_key_id.clone();
             let pubkey = verifying_key_hex(&cfg);
             let cfg_arc = Arc::new(cfg);
-            if let Some(sched) = canary
+            let canary_handle = if let Some(sched) = canary
                 && sched.enabled
             {
-                let _handle = spawn_canary_scheduler(Arc::clone(&cfg_arc), sched);
-            }
+                Some(spawn_canary_scheduler(Arc::clone(&cfg_arc), sched))
+            } else {
+                None
+            };
             println!("srx-gateway listening on {listen} key_id={key_id} pubkey={pubkey}");
-            if let Err(err) = serve_tcp(listen, cfg_arc).await {
+            let serve_res = serve_tcp_with_shutdown(listen, cfg_arc, shutdown_signal()).await;
+            if let Some(handle) = canary_handle {
+                handle.abort();
+            }
+            if let Err(err) = serve_res {
                 eprintln!("error: {err}");
                 return ExitCode::FAILURE;
             }

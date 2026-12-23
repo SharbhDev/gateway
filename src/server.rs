@@ -17,9 +17,9 @@ use ed25519_dalek::SigningKey;
 use http_body_util::combinators::BoxBody;
 use http_body_util::{BodyExt, Full, Limited};
 use hyper::body::Incoming;
-use hyper::header::{AUTHORIZATION, CONTENT_LENGTH, CONTENT_TYPE, COOKIE, HOST};
+use hyper::header::{ALLOW, AUTHORIZATION, CONTENT_LENGTH, CONTENT_TYPE, COOKIE, HOST};
 use hyper::service::service_fn;
-use hyper::{Request, Response, StatusCode};
+use hyper::{Method, Request, Response, StatusCode};
 use hyper_util::rt::TokioIo;
 use rustls::pki_types::ServerName;
 use std::net::SocketAddr;
@@ -63,6 +63,45 @@ fn json_error(status: StatusCode, msg: &str) -> Response<RespBody> {
         .header(CONTENT_TYPE, "application/json")
         .body(body)
         .unwrap_or_else(|_| Response::new(Full::new(Bytes::new()).map_err(|n| match n {}).boxed()))
+}
+
+fn method_not_allowed(allow: &'static str) -> Response<RespBody> {
+    let payload = format!(r#"{{"error":{{"message":"method not allowed; expected {allow}"}}}}"#);
+    let body = Full::new(Bytes::from(payload))
+        .map_err(|never| match never {})
+        .boxed();
+    Response::builder()
+        .status(StatusCode::METHOD_NOT_ALLOWED)
+        .header(ALLOW, allow)
+        .header(CONTENT_TYPE, "application/json")
+        .body(body)
+        .unwrap_or_else(|_| Response::new(Full::new(Bytes::new()).map_err(|n| match n {}).boxed()))
+}
+
+/// Extracts `(prompt_tokens, completion_tokens, cached_tokens)` from OpenAI JSON `usage` only.
+fn extract_usage_tokens(resp_bytes: &[u8]) -> Option<(u64, u64, u64)> {
+    let val: serde_json::Value = serde_json::from_slice(resp_bytes).ok()?;
+    let usage = val.get("usage")?.as_object()?;
+    let prompt_tokens = usage
+        .get("prompt_tokens")
+        .or_else(|| usage.get("input_tokens"))
+        .and_then(|v| v.as_u64())?;
+    let completion_tokens = usage
+        .get("completion_tokens")
+        .or_else(|| usage.get("output_tokens"))
+        .and_then(|v| v.as_u64())
+        .unwrap_or(0);
+    let cached_raw = usage
+        .get("prompt_tokens_details")
+        .or_else(|| usage.get("input_tokens_details"))
+        .and_then(|d| d.get("cached_tokens"))
+        .and_then(|v| v.as_u64())
+        .unwrap_or(0);
+    Some((
+        prompt_tokens,
+        completion_tokens,
+        cached_raw.min(prompt_tokens),
+    ))
 }
 
 fn now_utc_secs() -> i64 {
@@ -142,8 +181,12 @@ async fn handle_request(
     req: Request<Incoming>,
     cfg: Arc<GatewayConfig>,
 ) -> Result<Response<RespBody>, hyper::Error> {
+    let method = req.method().clone();
     let path = req.uri().path().to_owned();
     if path == "/healthz" {
+        if method != Method::GET {
+            return Ok(method_not_allowed("GET"));
+        }
         let quarantined = cfg.health.is_quarantined(&cfg.upstream_provider);
         let payload = format!(r#"{{"status":"ok","quarantined":{quarantined}}}"#);
         let body = Full::new(Bytes::from(payload))
@@ -157,8 +200,121 @@ async fn handle_request(
                 Response::new(Full::new(Bytes::new()).map_err(|n| match n {}).boxed())
             }));
     }
+    if path == "/readyz" {
+        if method != Method::GET {
+            return Ok(method_not_allowed("GET"));
+        }
+        let quarantined = cfg.health.is_quarantined(&cfg.upstream_provider);
+        let (status, payload) = if quarantined {
+            (
+                StatusCode::SERVICE_UNAVAILABLE,
+                serde_json::json!({
+                    "ready": false,
+                    "reason": "upstream_quarantined",
+                    "upstream_provider": cfg.upstream_provider,
+                })
+                .to_string(),
+            )
+        } else {
+            (
+                StatusCode::OK,
+                serde_json::json!({
+                    "ready": true,
+                    "upstream_provider": cfg.upstream_provider,
+                })
+                .to_string(),
+            )
+        };
+        let body = Full::new(Bytes::from(payload))
+            .map_err(|never| match never {})
+            .boxed();
+        return Ok(Response::builder()
+            .status(status)
+            .header(CONTENT_TYPE, "application/json")
+            .body(body)
+            .unwrap_or_else(|_| {
+                Response::new(Full::new(Bytes::new()).map_err(|n| match n {}).boxed())
+            }));
+    }
+    if path == "/v1/models" {
+        if method != Method::GET {
+            return Ok(method_not_allowed("GET"));
+        }
+        if req.headers().contains_key(COOKIE) {
+            return Ok(json_error(
+                StatusCode::BAD_REQUEST,
+                "cookies rejected on api origin",
+            ));
+        }
+        if cfg.health.is_quarantined(&cfg.upstream_provider) {
+            return Ok(json_error(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "upstream provider quarantined by canary probe",
+            ));
+        }
+        let bearer = req
+            .headers()
+            .get(AUTHORIZATION)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|s| s.strip_prefix("Bearer "))
+            .unwrap_or("");
+        let Some(tenant) = cfg.tenants.authenticate(bearer).cloned() else {
+            return Ok(json_error(
+                StatusCode::UNAUTHORIZED,
+                "invalid gateway API key",
+            ));
+        };
+        let Some(upstream_key) = cfg.key_shards.key_for(tenant.risk_tier).map(str::to_owned) else {
+            return Ok(json_error(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "upstream key shard unavailable",
+            ));
+        };
+        let request_id = req
+            .headers()
+            .get("x-request-id")
+            .and_then(|v| v.to_str().ok())
+            .filter(|s| !s.is_empty() && s.len() <= 128)
+            .map(str::to_owned)
+            .unwrap_or_else(next_request_id);
+        match send_upstream_request(
+            &cfg.upstream_base_url,
+            "GET",
+            "/v1/models",
+            &upstream_key,
+            None,
+            &request_id,
+        )
+        .await
+        {
+            Ok((status, content_type, resp_bytes)) => {
+                let body = Full::new(resp_bytes).map_err(|n| match n {}).boxed();
+                return Ok(Response::builder()
+                    .status(status)
+                    .header(CONTENT_TYPE, content_type)
+                    .header("x-srx-upstream-provider", &cfg.upstream_provider)
+                    .header("x-srx-zdr-assurance", "contractual_dpa_pinned")
+                    .body(body)
+                    .unwrap_or_else(|_| {
+                        Response::new(Full::new(Bytes::new()).map_err(|n| match n {}).boxed())
+                    }));
+            }
+            Err(UpstreamPostError::BeforeResponse(msg)) => {
+                return Ok(json_error(StatusCode::BAD_GATEWAY, &msg));
+            }
+            Err(UpstreamPostError::BodyInterrupted) => {
+                return Ok(json_error(
+                    StatusCode::BAD_GATEWAY,
+                    "upstream stream interrupted",
+                ));
+            }
+        }
+    }
     if !matches!(path.as_str(), "/v1/chat/completions" | "/v1/responses") {
         return Ok(json_error(StatusCode::NOT_FOUND, "unsupported route"));
+    }
+    if method != Method::POST {
+        return Ok(method_not_allowed("POST"));
     }
     if req.headers().contains_key(COOKIE) {
         return Ok(json_error(
@@ -196,6 +352,16 @@ async fn handle_request(
         .get("x-srx-bulk-wave")
         .and_then(|v| v.to_str().ok())
         .is_some_and(|v| v.eq_ignore_ascii_case("true"));
+    let work_class = match req
+        .headers()
+        .get("x-srx-work-class")
+        .and_then(|v| v.to_str().ok())
+    {
+        Some(raw) if raw.trim().eq_ignore_ascii_case("off_peak_batch") => {
+            PackWorkClass::OffPeakBatch
+        }
+        _ => PackWorkClass::Interactive,
+    };
     let request_id = req
         .headers()
         .get("x-request-id")
@@ -333,21 +499,37 @@ async fn handle_request(
         }
     };
 
-    let actual_out_tokens = u64::try_from(resp_bytes.len() / 4).unwrap_or(1).max(1);
-    let raw_cost = estimate_worst_case_micros(
-        prefill_est,
+    let (in_tok, out_tok, cached_tok) = extract_usage_tokens(&resp_bytes).unwrap_or_else(|| {
+        (
+            prefill_est,
+            u64::try_from(resp_bytes.len() / 4).unwrap_or(1).max(1),
+            0,
+        )
+    });
+    let uncached_in_tok = in_tok.saturating_sub(cached_tok);
+    let cached_in_cost = estimate_worst_case_micros(cached_tok, cfg.in_price_per_mtok_micros, 0, 0);
+    let uncached_and_out_cost = estimate_worst_case_micros(
+        uncached_in_tok,
         cfg.in_price_per_mtok_micros,
-        actual_out_tokens,
+        out_tok,
         cfg.out_price_per_mtok_micros,
     );
     let (cost_micros, final_state, final_kind, final_reset) = match tenant.mode {
         GatewayMode::Metered => {
-            let (charged, rem) = cfg.metered.settle(&idem_key, raw_cost).unwrap_or((0, 0));
+            let metered_cost = uncached_and_out_cost.saturating_add(weighted_pack_micros(
+                cached_in_cost,
+                PackWorkClass::CacheHit,
+            ));
+            let (charged, rem) = cfg
+                .metered
+                .settle(&idem_key, metered_cost)
+                .unwrap_or((0, 0));
             quota_remaining = rem;
             (charged, quota_state, limit_kind, quota_reset_at)
         }
         GatewayMode::Pack => {
-            let weighted = weighted_pack_micros(raw_cost, PackWorkClass::Interactive);
+            let weighted = weighted_pack_micros(cached_in_cost, PackWorkClass::CacheHit)
+                .saturating_add(weighted_pack_micros(uncached_and_out_cost, work_class));
             let st = cfg.pack.record_usage(&tenant.tenant_id, weighted, now).ok();
             if let Some(s) = st {
                 quota_remaining = s.remaining_micros;
@@ -363,7 +545,7 @@ async fn handle_request(
         upstream_provider: cfg.upstream_provider.clone(),
         model_id,
         zdr_contract_id: tenant.zdr_contract_id,
-        cache_hit_tokens: 0,
+        cache_hit_tokens: cached_tok,
         cost_micros,
     };
     let att_hdr = sign_route_attestation(&att_payload, &cfg.signing_key_id, &cfg.signing_key)
@@ -398,6 +580,25 @@ async fn post_upstream_json(
     path: &str,
     api_key: &str,
     body: Vec<u8>,
+    request_id: &str,
+) -> Result<(StatusCode, String, Bytes), UpstreamPostError> {
+    send_upstream_request(
+        upstream_base_url,
+        "POST",
+        path,
+        api_key,
+        Some(body),
+        request_id,
+    )
+    .await
+}
+
+async fn send_upstream_request(
+    upstream_base_url: &str,
+    method: &str,
+    path: &str,
+    api_key: &str,
+    body: Option<Vec<u8>>,
     request_id: &str,
 ) -> Result<(StatusCode, String, Bytes), UpstreamPostError> {
     let (is_tls, up_host, up_port, up_prefix) =
@@ -463,19 +664,24 @@ async fn post_upstream_json(
         snd
     };
 
-    let req = Request::builder()
-        .method("POST")
+    let payload_bytes = body.unwrap_or_default();
+    let mut builder = Request::builder()
+        .method(method)
         .uri(&up_path)
         .header(HOST, &authority)
-        .header(CONTENT_TYPE, "application/json")
-        .header(CONTENT_LENGTH, body.len())
         .header(AUTHORIZATION, format!("Bearer {api_key}"))
         .header("x-request-id", request_id)
         .header(
             "user-agent",
             format!("sharbh-gateway/{}", env!("CARGO_PKG_VERSION")),
-        )
-        .body(Full::new(Bytes::from(body)))
+        );
+    if !payload_bytes.is_empty() || method == "POST" {
+        builder = builder
+            .header(CONTENT_TYPE, "application/json")
+            .header(CONTENT_LENGTH, payload_bytes.len());
+    }
+    let req = builder
+        .body(Full::new(Bytes::from(payload_bytes)))
         .map_err(|_| {
             UpstreamPostError::BeforeResponse("build upstream request failed".to_owned())
         })?;
@@ -581,16 +787,24 @@ pub fn spawn_canary_scheduler(
     })
 }
 
-/// Runs the blind-streaming `hyper 1.x` gateway server on an already-bound TCP listener.
-pub async fn serve_on_listener(
+/// Runs the blind-streaming `hyper 1.x` gateway server until `shutdown` resolves.
+pub async fn serve_on_listener_with_shutdown<F>(
     listener: tokio::net::TcpListener,
     cfg: Arc<GatewayConfig>,
-) -> Result<(), String> {
+    shutdown: F,
+) -> Result<(), String>
+where
+    F: std::future::Future<Output = ()> + Send,
+{
+    tokio::pin!(shutdown);
     loop {
-        let (stream, _peer) = listener
-            .accept()
-            .await
-            .map_err(|e| format!("accept failed: {e}"))?;
+        let stream = tokio::select! {
+            _ = &mut shutdown => break,
+            accepted = listener.accept() => {
+                let (s, _peer) = accepted.map_err(|e| format!("accept failed: {e}"))?;
+                s
+            }
+        };
         let cfg_clone = Arc::clone(&cfg);
         tokio::spawn(async move {
             let io = TokioIo::new(stream);
@@ -600,12 +814,33 @@ pub async fn serve_on_listener(
                 .await;
         });
     }
+    Ok(())
+}
+
+/// Runs the blind-streaming `hyper 1.x` gateway server on an already-bound TCP listener.
+pub async fn serve_on_listener(
+    listener: tokio::net::TcpListener,
+    cfg: Arc<GatewayConfig>,
+) -> Result<(), String> {
+    serve_on_listener_with_shutdown(listener, cfg, std::future::pending()).await
+}
+
+/// Binds `addr` and runs the blind-streaming gateway server until `shutdown` resolves.
+pub async fn serve_tcp_with_shutdown<F>(
+    addr: SocketAddr,
+    cfg: Arc<GatewayConfig>,
+    shutdown: F,
+) -> Result<(), String>
+where
+    F: std::future::Future<Output = ()> + Send,
+{
+    let listener = tokio::net::TcpListener::bind(addr)
+        .await
+        .map_err(|e| format!("bind {addr} failed: {e}"))?;
+    serve_on_listener_with_shutdown(listener, cfg, shutdown).await
 }
 
 /// Binds `addr` and runs the blind-streaming gateway server.
 pub async fn serve_tcp(addr: SocketAddr, cfg: Arc<GatewayConfig>) -> Result<(), String> {
-    let listener = tokio::net::TcpListener::bind(addr)
-        .await
-        .map_err(|e| format!("bind {addr} failed: {e}"))?;
-    serve_on_listener(listener, cfg).await
+    serve_tcp_with_shutdown(addr, cfg, std::future::pending()).await
 }

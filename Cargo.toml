@@ -6,7 +6,7 @@ rust-version = "1.92.0"
 license = "Apache-2.0"
 repository = "https://github.com/SharbhDev/gateway"
 authors = ["Sarvex ☠ Jatasra <sarvex.jatasra@gmail.com>"]
-description = "Pure-Rust MIT blind-streaming inference router for Sharbh (metered and pack modes)."
+description = "Pure-Rust Apache-2.0 blind-streaming inference router for Sharbh (metered and pack modes)."
 
 [[bin]]
 name = "srx-gateway"
