@@ -1,7 +1,7 @@
 # Sharbh Gateway supply-chain, license, ban, and source policy (cargo-deny v0.18+).
 
 [graph]
-all-features = false
+all-features = true
 no-default-features = false
 
 [advisories]
