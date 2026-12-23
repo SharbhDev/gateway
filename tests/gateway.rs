@@ -1067,3 +1067,233 @@ async fn server_readyz_models_methods_usage_cache_billing_and_graceful_shutdown(
     assert!(serve_res.is_ok(), "unexpected serve error: {serve_res:?}");
     let _ = up_srv.await;
 }
+
+async fn read_until_contains(stream: &mut tokio::net::TcpStream, needle: &str) -> String {
+    let mut out = Vec::new();
+    let mut chunk = [0u8; 2048];
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(3);
+    loop {
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        assert!(
+            !remaining.is_zero(),
+            "timed out waiting for '{needle}' in: {}",
+            String::from_utf8_lossy(&out)
+        );
+        let n = tokio::time::timeout(remaining, stream.read(&mut chunk))
+            .await
+            .unwrap_or_else(|_| panic!("read timeout waiting for '{needle}'"))
+            .unwrap_or_else(|e| panic!("read error: {e}"));
+        if n == 0 {
+            break;
+        }
+        out.extend_from_slice(&chunk[..n]);
+        let s = String::from_utf8_lossy(&out);
+        if s.contains(needle) {
+            return s.into_owned();
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+#[tokio::test]
+async fn blind_sse_streams_incrementally_holds_pack_slot_and_bills_on_disconnect() {
+    use gateway::billing::{PackCaps, estimate_worst_case_micros};
+    use gateway::server::serve_on_listener_with_shutdown;
+
+    let release_all = Arc::new(tokio::sync::Notify::new());
+    let release_srv = Arc::clone(&release_all);
+    let up_listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .unwrap_or_else(|e| panic!("bind mock sse upstream: {e}"));
+    let up_addr = up_listener
+        .local_addr()
+        .unwrap_or_else(|e| panic!("mock sse addr: {e}"));
+    let up_srv = tokio::spawn(async move {
+        for idx in 0..4 {
+            let Ok((mut tcp, _)) = up_listener.accept().await else {
+                break;
+            };
+            let rel = Arc::clone(&release_srv);
+            tokio::spawn(async move {
+                let mut buf = vec![0u8; 4096];
+                let _ = tcp.read(&mut buf).await;
+                if idx == 3 {
+                    let body = r#"{"id":"after-drop","choices":[{"message":{"content":"ok"}}]}"#;
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = tcp.write_all(resp.as_bytes()).await;
+                    return;
+                }
+                let head = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n";
+                let first = "data: {\"delta\":\"hello\"}\n\n";
+                let chunk1 = format!("{:x}\r\n{first}\r\n", first.len());
+                let _ = tcp.write_all(head.as_bytes()).await;
+                let _ = tcp.write_all(chunk1.as_bytes()).await;
+                let _ = tcp.flush().await;
+                rel.notified().await;
+            });
+        }
+    });
+
+    let sk = SigningKey::from_bytes(&[0x77u8; 32]);
+    let mut keys = BTreeMap::new();
+    keys.insert("gw-sse".to_owned(), key_hex(&sk));
+    let mut tenants = TenantRegistry::new();
+    tenants.register_key(
+        "t-stream",
+        "srx_gw_stream_metered",
+        GatewayMode::Metered,
+        RiskTier::Vetted,
+        "dpa-sse",
+    );
+    tenants.register_key(
+        "t-pack-sse",
+        "srx_gw_stream_pack",
+        GatewayMode::Pack,
+        RiskTier::Vetted,
+        "dpa-sse",
+    );
+    let mut key_shards = UpstreamKeyShards::new();
+    key_shards.insert(RiskTier::Vetted, "upstream-sse-key".to_owned());
+
+    let metered = MeteredLedger::new();
+    metered
+        .credit("t-stream", 50_000)
+        .unwrap_or_else(|e| panic!("credit: {e}"));
+    let metered_check = metered.clone();
+
+    let cfg = Arc::new(GatewayConfig {
+        upstream_base_url: format!("http://{up_addr}"),
+        upstream_provider: "mock-sse".to_owned(),
+        signing_key_id: "gw-sse".to_owned(),
+        signing_key: sk,
+        hmac_secret: Zeroizing::new(b"0123456789abcdef-sse-hmac".to_vec()),
+        tenants,
+        key_shards,
+        metered,
+        pack: PackLedger::new(PackCaps::default()),
+        health: HostHealthRegistry::new(),
+        in_price_per_mtok_micros: 1_000_000,
+        out_price_per_mtok_micros: 2_000_000,
+    });
+
+    let gw_listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .unwrap_or_else(|e| panic!("bind gateway: {e}"));
+    let gw_addr = gw_listener
+        .local_addr()
+        .unwrap_or_else(|e| panic!("gw addr: {e}"));
+    let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+    let gw_task = tokio::spawn(serve_on_listener_with_shutdown(
+        gw_listener,
+        cfg,
+        async move {
+            let _ = rx.await;
+        },
+    ));
+
+    // Sub-test A: Metered zero-buffering SSE + mid-stream bill-on-disconnect refund.
+    let body_m =
+        r#"{"model":"m-sse","max_tokens":4000,"messages":[{"role":"user","content":"hi"}]}"#;
+    let worst_case =
+        estimate_worst_case_micros((body_m.len() / 4) as u64 + 20, 1_000_000, 4_000, 2_000_000);
+    let req_m = format!(
+        "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer srx_gw_stream_metered\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body_m}",
+        body_m.len()
+    );
+    let mut cli_m = tokio::net::TcpStream::connect(gw_addr)
+        .await
+        .unwrap_or_else(|e| panic!("connect metered sse: {e}"));
+    cli_m
+        .write_all(req_m.as_bytes())
+        .await
+        .unwrap_or_else(|e| panic!("write metered sse: {e}"));
+    let got_m = read_until_contains(&mut cli_m, "\"hello\"").await;
+    assert!(got_m.starts_with("HTTP/1.1 200 "), "got_m: {got_m}");
+    assert!(
+        got_m
+            .to_ascii_lowercase()
+            .contains("content-type: text/event-stream")
+    );
+    let att_line = got_m
+        .lines()
+        .find(|l| {
+            l.to_ascii_lowercase()
+                .starts_with("x-srx-route-attestation:")
+        })
+        .and_then(|l| l.split_once(':').map(|(_, v)| v.trim()))
+        .unwrap_or_else(|| panic!("missing attestation header: {got_m}"));
+    assert!(verify_route_attestation_header(att_line, &keys, &BTreeSet::new(), None).is_ok());
+
+    // Drop mid-stream before upstream finishes; wait briefly for Drop-based settlement.
+    drop(cli_m);
+    let mut after_m = 50_000;
+    for _ in 0..50 {
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        after_m = metered_check
+            .available_micros("t-stream")
+            .unwrap_or_else(|e| panic!("avail: {e}"));
+        if after_m > 50_000 - worst_case && after_m < 50_000 {
+            break;
+        }
+    }
+    assert!(
+        after_m > 50_000 - worst_case && after_m < 50_000,
+        "expected bill-on-disconnect settlement strictly between {} and 50000, got {after_m}",
+        50_000 - worst_case
+    );
+
+    // Sub-test B: Pack stream slots stay held while SSE streams are open and release on drop.
+    let body_p = r#"{"model":"m-sse","max_tokens":64,"messages":[{"role":"user","content":"hi"}]}"#;
+    let req_p = format!(
+        "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer srx_gw_stream_pack\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body_p}",
+        body_p.len()
+    );
+    let mut p1 = tokio::net::TcpStream::connect(gw_addr)
+        .await
+        .unwrap_or_else(|e| panic!("connect p1: {e}"));
+    p1.write_all(req_p.as_bytes())
+        .await
+        .unwrap_or_else(|e| panic!("write p1: {e}"));
+    let _ = read_until_contains(&mut p1, "\"hello\"").await;
+
+    let mut p2 = tokio::net::TcpStream::connect(gw_addr)
+        .await
+        .unwrap_or_else(|e| panic!("connect p2: {e}"));
+    p2.write_all(req_p.as_bytes())
+        .await
+        .unwrap_or_else(|e| panic!("write p2: {e}"));
+    let _ = read_until_contains(&mut p2, "\"hello\"").await;
+
+    let p3 = raw_http_request(gw_addr, &req_p).await;
+    assert!(
+        p3.starts_with("HTTP/1.1 429 "),
+        "expected 429 while 2 SSE active, got: {p3}"
+    );
+
+    drop(p1);
+    let mut p4_ok = false;
+    for _ in 0..50 {
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        let p4 = raw_http_request(gw_addr, &req_p).await;
+        if p4.starts_with("HTTP/1.1 200 ") {
+            p4_ok = true;
+            break;
+        }
+    }
+    assert!(
+        p4_ok,
+        "expected pack slot release after SSE client disconnect"
+    );
+
+    drop(p2);
+    release_all.notify_waiters();
+    let _ = tx.send(());
+    let serve_res = gw_task
+        .await
+        .unwrap_or_else(|e| panic!("join gateway task: {e}"));
+    assert!(serve_res.is_ok());
+    let _ = up_srv.await;
+}

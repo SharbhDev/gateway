@@ -103,7 +103,7 @@ Optional `"canary"` block in `gateway.json` enables periodic background probing 
 * `GET /healthz`: Liveness probe returning `{"status":"ok","quarantined":<bool>}`.
 * `GET /readyz`: Readiness probe returning `200 OK` when healthy and `503 Service Unavailable` when canary-quarantined.
 * `GET /v1/models`: Authenticated proxy to upstream model listings (rejects cookies, enforces quarantine, returns `x-srx-upstream-provider` and `x-srx-zdr-assurance`).
-* `POST /v1/chat/completions` and `POST /v1/responses`: Blind-streaming inference endpoints with `usage` + `cached_tokens` billing, signed `x-srx-route-attestation`, and optional `x-srx-work-class: off_peak_batch` (`0.35x` weight in `pack` mode; cached input weighted at `0.1x`).
+* `POST /v1/chat/completions` and `POST /v1/responses`: Blind-streaming inference endpoints with zero-buffering `text/event-stream` SSE passthrough, live `pack` stream slot holding, automatic mid-stream `metered` bill-on-disconnect settlement, `usage` + `cached_tokens` billing, signed `x-srx-route-attestation`, and optional `x-srx-work-class: off_peak_batch` (`0.35x` weight in `pack` mode; cached input weighted at `0.1x`).
 * Wrong HTTP methods return `405 Method Not Allowed` with an `Allow` header.
 * `srx-gateway serve` stops cleanly on `SIGINT` and `SIGTERM`, aborting the canary scheduler task.
 

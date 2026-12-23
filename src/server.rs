@@ -5,7 +5,7 @@ use crate::attestation::{
 };
 use crate::billing::{
     BillingError, GatewayMode, MeteredLedger, PackLedger, PackWorkClass, QuotaBackpressureState,
-    QuotaWindowKind, estimate_worst_case_micros, weighted_pack_micros,
+    QuotaWindowKind, StreamSlotGuard, estimate_worst_case_micros, weighted_pack_micros,
 };
 use crate::canary::{
     CanaryProbeRecord, CanaryProbeSpec, CanaryProbeVerdict, CanaryScheduleConfig,
@@ -16,15 +16,19 @@ use bytes::Bytes;
 use ed25519_dalek::SigningKey;
 use http_body_util::combinators::BoxBody;
 use http_body_util::{BodyExt, Full, Limited};
-use hyper::body::Incoming;
-use hyper::header::{ALLOW, AUTHORIZATION, CONTENT_LENGTH, CONTENT_TYPE, COOKIE, HOST};
+use hyper::body::{Body, Frame, Incoming, SizeHint};
+use hyper::header::{
+    ALLOW, AUTHORIZATION, CACHE_CONTROL, CONTENT_LENGTH, CONTENT_TYPE, COOKIE, HOST,
+};
 use hyper::service::service_fn;
 use hyper::{Method, Request, Response, StatusCode};
 use hyper_util::rt::TokioIo;
 use rustls::pki_types::ServerName;
 use std::net::SocketAddr;
+use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::task::{Context, Poll};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use zeroize::Zeroizing;
 
@@ -49,6 +53,95 @@ pub struct GatewayConfig {
 }
 
 type RespBody = BoxBody<Bytes, hyper::Error>;
+
+/// Zero-buffering SSE body holding `PackStreamGuard` and settling billing on EOF or drop.
+struct BlindSseStreamBody {
+    inner: Pin<Box<Incoming>>,
+    bytes_forwarded: u64,
+    settled: bool,
+    cfg: Arc<GatewayConfig>,
+    mode: GatewayMode,
+    tenant_id: String,
+    idem_key: String,
+    prefill_est: u64,
+    work_class: PackWorkClass,
+    _pack_guard: Option<StreamSlotGuard>,
+}
+
+impl BlindSseStreamBody {
+    fn settle_once(&mut self) {
+        if self.settled {
+            return;
+        }
+        self.settled = true;
+        let out_tokens = if self.bytes_forwarded == 0 {
+            0
+        } else {
+            (self.bytes_forwarded / 4).max(1)
+        };
+        let raw_cost = estimate_worst_case_micros(
+            self.prefill_est,
+            self.cfg.in_price_per_mtok_micros,
+            out_tokens,
+            self.cfg.out_price_per_mtok_micros,
+        );
+        match self.mode {
+            GatewayMode::Metered => {
+                let _ = self.cfg.metered.settle(&self.idem_key, raw_cost);
+            }
+            GatewayMode::Pack => {
+                let weighted = weighted_pack_micros(raw_cost, self.work_class);
+                let _ = self
+                    .cfg
+                    .pack
+                    .record_usage(&self.tenant_id, weighted, now_utc_secs());
+            }
+        }
+    }
+}
+
+impl Body for BlindSseStreamBody {
+    type Data = Bytes;
+    type Error = hyper::Error;
+
+    fn poll_frame(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<Frame<Self::Data>, Self::Error>>> {
+        let this = self.get_mut();
+        match this.inner.as_mut().poll_frame(cx) {
+            Poll::Ready(Some(Ok(frame))) => {
+                if let Some(data) = frame.data_ref() {
+                    this.bytes_forwarded = this.bytes_forwarded.saturating_add(data.len() as u64);
+                }
+                Poll::Ready(Some(Ok(frame)))
+            }
+            Poll::Ready(None) => {
+                this.settle_once();
+                Poll::Ready(None)
+            }
+            Poll::Ready(Some(Err(err))) => {
+                this.settle_once();
+                Poll::Ready(Some(Err(err)))
+            }
+            Poll::Pending => Poll::Pending,
+        }
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.inner.is_end_stream()
+    }
+
+    fn size_hint(&self) -> SizeHint {
+        self.inner.size_hint()
+    }
+}
+
+impl Drop for BlindSseStreamBody {
+    fn drop(&mut self) {
+        self.settle_once();
+    }
+}
 
 fn json_error(status: StatusCode, msg: &str) -> Response<RespBody> {
     let payload = format!(
@@ -469,16 +562,17 @@ async fn handle_request(
         },
     };
 
-    let up_result = post_upstream_json(
+    let up_resp = match send_upstream_head(
         &cfg.upstream_base_url,
+        "POST",
         &path,
         &upstream_key,
-        fwd_body,
+        Some(fwd_body),
         &request_id,
     )
-    .await;
-    let (status, content_type, resp_bytes) = match up_result {
-        Ok(triple) => triple,
+    .await
+    {
+        Ok(resp) => resp,
         Err(UpstreamPostError::BeforeResponse(msg)) => {
             if tenant.mode == GatewayMode::Metered {
                 let _ = cfg.metered.settle(&idem_key, 0);
@@ -486,7 +580,78 @@ async fn handle_request(
             return Ok(json_error(StatusCode::BAD_GATEWAY, &msg));
         }
         Err(UpstreamPostError::BodyInterrupted) => {
-            // Bill-on-disconnect: settle consumed prefill estimate even on interrupted stream.
+            if tenant.mode == GatewayMode::Metered {
+                let prefill_cost =
+                    estimate_worst_case_micros(prefill_est, cfg.in_price_per_mtok_micros, 0, 0);
+                let _ = cfg.metered.settle(&idem_key, prefill_cost);
+            }
+            return Ok(json_error(
+                StatusCode::BAD_GATEWAY,
+                "upstream stream interrupted",
+            ));
+        }
+    };
+    let status = up_resp.status();
+    let content_type = up_resp
+        .headers()
+        .get(CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("application/json")
+        .to_owned();
+    let is_sse = content_type
+        .to_ascii_lowercase()
+        .starts_with("text/event-stream");
+    if is_sse {
+        let prefill_cost =
+            estimate_worst_case_micros(prefill_est, cfg.in_price_per_mtok_micros, 0, 0);
+        let att_payload = RouteAttestationPayload {
+            request_id,
+            upstream_provider: cfg.upstream_provider.clone(),
+            model_id,
+            zdr_contract_id: tenant.zdr_contract_id,
+            cache_hit_tokens: 0,
+            cost_micros: prefill_cost,
+        };
+        let att_hdr = sign_route_attestation(&att_payload, &cfg.signing_key_id, &cfg.signing_key)
+            .and_then(|att| encode_route_attestation_header(&att))
+            .unwrap_or_default();
+        let stream_body = BlindSseStreamBody {
+            inner: Box::pin(up_resp.into_body()),
+            bytes_forwarded: 0,
+            settled: false,
+            cfg: Arc::clone(&cfg),
+            mode: tenant.mode,
+            tenant_id: tenant.tenant_id,
+            idem_key,
+            prefill_est,
+            work_class,
+            _pack_guard: _pack_guard.take(),
+        }
+        .boxed();
+        let resp = Response::builder()
+            .status(status)
+            .header(CONTENT_TYPE, content_type)
+            .header(CACHE_CONTROL, "no-cache")
+            .header("x-srx-upstream-provider", &cfg.upstream_provider)
+            .header("x-srx-sticky-hit", "true")
+            .header("x-srx-zdr-assurance", "contractual_dpa_pinned")
+            .header("x-srx-cost-micros", prefill_cost.to_string())
+            .header("x-srx-quota-remaining-micros", quota_remaining.to_string())
+            .header("x-srx-quota-reset-at", quota_reset_at.to_string())
+            .header("x-srx-quota-state", quota_state.as_header_str())
+            .header("x-srx-limit-kind", limit_kind.as_header_str())
+            .header("x-srx-route-attestation", att_hdr)
+            .body(stream_body)
+            .unwrap_or_else(|_| {
+                Response::new(Full::new(Bytes::new()).map_err(|n| match n {}).boxed())
+            });
+        return Ok(resp);
+    }
+
+    let resp_bytes = match up_resp.into_body().collect().await {
+        Ok(collected) => collected.to_bytes(),
+        Err(_) => {
+            // Bill-on-disconnect: settle consumed prefill estimate even on interrupted body.
             if tenant.mode == GatewayMode::Metered {
                 let prefill_cost =
                     estimate_worst_case_micros(prefill_est, cfg.in_price_per_mtok_micros, 0, 0);
@@ -601,6 +766,32 @@ async fn send_upstream_request(
     body: Option<Vec<u8>>,
     request_id: &str,
 ) -> Result<(StatusCode, String, Bytes), UpstreamPostError> {
+    let up_resp =
+        send_upstream_head(upstream_base_url, method, path, api_key, body, request_id).await?;
+    let status = up_resp.status();
+    let content_type = up_resp
+        .headers()
+        .get(CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("application/json")
+        .to_owned();
+    let resp_bytes = up_resp
+        .into_body()
+        .collect()
+        .await
+        .map_err(|_| UpstreamPostError::BodyInterrupted)?
+        .to_bytes();
+    Ok((status, content_type, resp_bytes))
+}
+
+async fn send_upstream_head(
+    upstream_base_url: &str,
+    method: &str,
+    path: &str,
+    api_key: &str,
+    body: Option<Vec<u8>>,
+    request_id: &str,
+) -> Result<Response<Incoming>, UpstreamPostError> {
     let (is_tls, up_host, up_port, up_prefix) =
         parse_upstream_url(upstream_base_url).map_err(UpstreamPostError::BeforeResponse)?;
     let up_path = format!("{up_prefix}{path}");
@@ -690,20 +881,7 @@ async fn send_upstream_request(
         .await
         .map_err(|_| UpstreamPostError::BeforeResponse("upstream send timed out".to_owned()))?
         .map_err(|_| UpstreamPostError::BeforeResponse("upstream send failed".to_owned()))?;
-    let status = up_resp.status();
-    let content_type = up_resp
-        .headers()
-        .get(CONTENT_TYPE)
-        .and_then(|v| v.to_str().ok())
-        .unwrap_or("application/json")
-        .to_owned();
-    let resp_bytes = up_resp
-        .into_body()
-        .collect()
-        .await
-        .map_err(|_| UpstreamPostError::BodyInterrupted)?
-        .to_bytes();
-    Ok((status, content_type, resp_bytes))
+    Ok(up_resp)
 }
 
 /// Runs one deterministic temperature-0 canary probe and updates `cfg.health`.
