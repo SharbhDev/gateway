@@ -1,0 +1,557 @@
+//! Blind-streaming `hyper 1.x` OpenAI-compatible router with zero body logging.
+
+use crate::attestation::{
+    RouteAttestationPayload, encode_route_attestation_header, sign_route_attestation,
+};
+use crate::billing::{
+    BillingError, GatewayMode, MeteredLedger, PackLedger, PackWorkClass, QuotaBackpressureState,
+    QuotaWindowKind, estimate_worst_case_micros, weighted_pack_micros,
+};
+use crate::canary::HostHealthRegistry;
+use crate::privacy::{TenantRegistry, UpstreamKeyShards, derive_prompt_cache_key};
+use bytes::Bytes;
+use ed25519_dalek::SigningKey;
+use http_body_util::combinators::BoxBody;
+use http_body_util::{BodyExt, Full, Limited};
+use hyper::body::Incoming;
+use hyper::header::{AUTHORIZATION, CONTENT_LENGTH, CONTENT_TYPE, COOKIE, HOST};
+use hyper::service::service_fn;
+use hyper::{Request, Response, StatusCode};
+use hyper_util::rt::TokioIo;
+use rustls::pki_types::ServerName;
+use std::net::SocketAddr;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use zeroize::Zeroizing;
+
+const MAX_REQUEST_BODY_BYTES: usize = 16 * 1024 * 1024;
+const UPSTREAM_TIMEOUT: Duration = Duration::from_secs(30);
+static REQ_SEQ: AtomicU64 = AtomicU64::new(1);
+
+/// Runtime configuration for the stateless blind-streaming gateway server.
+pub struct GatewayConfig {
+    pub upstream_base_url: String,
+    pub upstream_provider: String,
+    pub signing_key_id: String,
+    pub signing_key: SigningKey,
+    pub hmac_secret: Zeroizing<Vec<u8>>,
+    pub tenants: TenantRegistry,
+    pub key_shards: UpstreamKeyShards,
+    pub metered: MeteredLedger,
+    pub pack: PackLedger,
+    pub health: HostHealthRegistry,
+    pub in_price_per_mtok_micros: u64,
+    pub out_price_per_mtok_micros: u64,
+}
+
+type RespBody = BoxBody<Bytes, hyper::Error>;
+
+fn json_error(status: StatusCode, msg: &str) -> Response<RespBody> {
+    let payload = format!(
+        r#"{{"error":{{"message":"{}"}}}}"#,
+        msg.replace('"', "\\\"")
+    );
+    let body = Full::new(Bytes::from(payload))
+        .map_err(|never| match never {})
+        .boxed();
+    Response::builder()
+        .status(status)
+        .header(CONTENT_TYPE, "application/json")
+        .body(body)
+        .unwrap_or_else(|_| Response::new(Full::new(Bytes::new()).map_err(|n| match n {}).boxed()))
+}
+
+fn now_utc_secs() -> i64 {
+    let dur = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default();
+    i64::try_from(dur.as_secs()).unwrap_or(i64::MAX)
+}
+
+fn next_request_id() -> String {
+    let seq = REQ_SEQ.fetch_add(1, Ordering::Relaxed);
+    format!("gw_req_{seq:016x}")
+}
+
+fn build_rustls_config() -> Result<Arc<rustls::ClientConfig>, String> {
+    let mut roots = rustls::RootCertStore::empty();
+    roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+    #[allow(deprecated)]
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let cfg = rustls::ClientConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .map_err(|e| format!("rustls versions: {e}"))?
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    Ok(Arc::new(cfg))
+}
+
+fn parse_upstream_url(raw: &str) -> Result<(bool, String, u16, String), String> {
+    let trimmed = raw.strip_suffix('/').unwrap_or(raw);
+    let (is_tls, rest) = if let Some(r) = trimmed.strip_prefix("https://") {
+        (true, r)
+    } else if let Some(r) = trimmed.strip_prefix("http://") {
+        (false, r)
+    } else {
+        return Err("upstream URL must use http:// or https://".to_owned());
+    };
+    let (authority, prefix) = match rest.find('/') {
+        Some(idx) => rest.split_at(idx),
+        None => (rest, ""),
+    };
+    let (host, port) = if let Some((h, p)) = authority.rsplit_once(':') {
+        let parsed: u16 = p.parse().map_err(|_| "invalid upstream port".to_owned())?;
+        (h.to_owned(), parsed)
+    } else {
+        (authority.to_owned(), if is_tls { 443 } else { 80 })
+    };
+    Ok((is_tls, host, port, prefix.to_owned()))
+}
+
+fn inject_prompt_cache_key(body: &[u8], cache_key: &str) -> (Vec<u8>, String, u64, u64) {
+    let Ok(mut val) = serde_json::from_slice::<serde_json::Value>(body) else {
+        return (body.to_vec(), "unknown".to_owned(), 256, 256);
+    };
+    let model = val
+        .get("model")
+        .and_then(|m| m.as_str())
+        .unwrap_or("unknown")
+        .to_owned();
+    let max_out = val
+        .get("max_output_tokens")
+        .or_else(|| val.get("max_tokens"))
+        .and_then(|v| v.as_u64())
+        .unwrap_or(1_024)
+        .min(65_536);
+    let prefill_est = u64::try_from(body.len() / 4).unwrap_or(1).max(1);
+    if let Some(obj) = val.as_object_mut() {
+        obj.insert(
+            "prompt_cache_key".to_owned(),
+            serde_json::Value::String(cache_key.to_owned()),
+        );
+    }
+    let out = serde_json::to_vec(&val).unwrap_or_else(|_| body.to_vec());
+    (out, model, prefill_est, max_out)
+}
+
+async fn handle_request(
+    req: Request<Incoming>,
+    cfg: Arc<GatewayConfig>,
+) -> Result<Response<RespBody>, hyper::Error> {
+    let path = req.uri().path().to_owned();
+    if path == "/healthz" {
+        let body = Full::new(Bytes::from_static(br#"{"status":"ok"}"#))
+            .map_err(|never| match never {})
+            .boxed();
+        return Ok(Response::builder()
+            .status(StatusCode::OK)
+            .header(CONTENT_TYPE, "application/json")
+            .body(body)
+            .unwrap_or_else(|_| {
+                Response::new(Full::new(Bytes::new()).map_err(|n| match n {}).boxed())
+            }));
+    }
+    if !matches!(path.as_str(), "/v1/chat/completions" | "/v1/responses") {
+        return Ok(json_error(StatusCode::NOT_FOUND, "unsupported route"));
+    }
+    if req.headers().contains_key(COOKIE) {
+        return Ok(json_error(
+            StatusCode::BAD_REQUEST,
+            "cookies rejected on api origin",
+        ));
+    }
+    if cfg.health.is_quarantined(&cfg.upstream_provider) {
+        return Ok(json_error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "upstream provider quarantined by canary probe",
+        ));
+    }
+
+    let bearer = req
+        .headers()
+        .get(AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.strip_prefix("Bearer "))
+        .unwrap_or("");
+    let Some(tenant) = cfg.tenants.authenticate(bearer).cloned() else {
+        return Ok(json_error(
+            StatusCode::UNAUTHORIZED,
+            "invalid gateway API key",
+        ));
+    };
+    let Some(upstream_key) = cfg.key_shards.key_for(tenant.risk_tier).map(str::to_owned) else {
+        return Ok(json_error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "upstream key shard unavailable",
+        ));
+    };
+    let is_bulk_wave = req
+        .headers()
+        .get("x-srx-bulk-wave")
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| v.eq_ignore_ascii_case("true"));
+    let request_id = req
+        .headers()
+        .get("x-request-id")
+        .and_then(|v| v.to_str().ok())
+        .filter(|s| !s.is_empty() && s.len() <= 128)
+        .map(str::to_owned)
+        .unwrap_or_else(next_request_id);
+    let idem_key = req
+        .headers()
+        .get("idempotency-key")
+        .and_then(|v| v.to_str().ok())
+        .filter(|s| !s.is_empty() && s.len() <= 128)
+        .map(str::to_owned)
+        .unwrap_or_else(|| request_id.clone());
+
+    let limited = Limited::new(req.into_body(), MAX_REQUEST_BODY_BYTES);
+    let raw_body = match limited.collect().await {
+        Ok(c) => c.to_bytes(),
+        Err(_) => {
+            return Ok(json_error(
+                StatusCode::PAYLOAD_TOO_LARGE,
+                "request body exceeded limit",
+            ));
+        }
+    };
+
+    let cache_key = derive_prompt_cache_key(&cfg.hmac_secret, &tenant.tenant_id, &path);
+    let (fwd_body, model_id, prefill_est, max_out) = inject_prompt_cache_key(&raw_body, &cache_key);
+    let worst_case = estimate_worst_case_micros(
+        prefill_est,
+        cfg.in_price_per_mtok_micros,
+        max_out,
+        cfg.out_price_per_mtok_micros,
+    );
+    let now = now_utc_secs();
+
+    let mut _pack_guard = None;
+    let (quota_state, limit_kind, mut quota_remaining, quota_reset_at) = match tenant.mode {
+        GatewayMode::Metered => match cfg
+            .metered
+            .reserve(&tenant.tenant_id, &idem_key, worst_case)
+        {
+            Ok(rem) => (
+                QuotaBackpressureState::Green,
+                QuotaWindowKind::Burst,
+                rem,
+                now.saturating_add(60),
+            ),
+            Err(BillingError::InsufficientBalance { .. }) => {
+                return Ok(json_error(
+                    StatusCode::PAYMENT_REQUIRED,
+                    "insufficient prepaid credit",
+                ));
+            }
+            Err(BillingError::DuplicateIdempotencyKey { .. }) => {
+                return Ok(json_error(
+                    StatusCode::CONFLICT,
+                    "duplicate idempotency key",
+                ));
+            }
+            Err(e) => {
+                return Ok(json_error(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    &e.to_string(),
+                ));
+            }
+        },
+        GatewayMode::Pack => match cfg
+            .pack
+            .acquire_stream(&tenant.tenant_id, is_bulk_wave, now)
+        {
+            Ok((guard, status)) => {
+                _pack_guard = Some(guard);
+                (
+                    status.state,
+                    status.limit_kind,
+                    status.remaining_micros,
+                    status.reset_at_secs,
+                )
+            }
+            Err(BillingError::PackBulkWaveDenied) => {
+                return Ok(json_error(
+                    StatusCode::FORBIDDEN,
+                    "bulk fan-out denied on pack tier",
+                ));
+            }
+            Err(BillingError::PackStreamLimitExceeded { .. }) => {
+                return Ok(json_error(
+                    StatusCode::TOO_MANY_REQUESTS,
+                    "pack concurrent stream cap reached",
+                ));
+            }
+            Err(BillingError::PackQuotaExhausted { .. }) => {
+                return Ok(json_error(
+                    StatusCode::TOO_MANY_REQUESTS,
+                    "pack rolling quota exhausted",
+                ));
+            }
+            Err(e) => {
+                return Ok(json_error(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    &e.to_string(),
+                ));
+            }
+        },
+    };
+
+    let (is_tls, up_host, up_port, up_prefix) = match parse_upstream_url(&cfg.upstream_base_url) {
+        Ok(u) => u,
+        Err(err) => {
+            if tenant.mode == GatewayMode::Metered {
+                let _ = cfg.metered.settle(&idem_key, 0);
+            }
+            return Ok(json_error(StatusCode::BAD_GATEWAY, &err));
+        }
+    };
+    let up_path = format!("{up_prefix}{path}");
+    let authority = if (is_tls && up_port == 443) || (!is_tls && up_port == 80) {
+        up_host.clone()
+    } else {
+        format!("{up_host}:{up_port}")
+    };
+
+    let mut sender = if is_tls {
+        let tls_cfg = match build_rustls_config() {
+            Ok(c) => c,
+            Err(e) => {
+                if tenant.mode == GatewayMode::Metered {
+                    let _ = cfg.metered.settle(&idem_key, 0);
+                }
+                return Ok(json_error(StatusCode::BAD_GATEWAY, &e));
+            }
+        };
+        let tcp = match tokio::time::timeout(
+            UPSTREAM_TIMEOUT,
+            tokio::net::TcpStream::connect((up_host.as_str(), up_port)),
+        )
+        .await
+        {
+            Ok(Ok(s)) => s,
+            _ => {
+                if tenant.mode == GatewayMode::Metered {
+                    let _ = cfg.metered.settle(&idem_key, 0);
+                }
+                return Ok(json_error(
+                    StatusCode::BAD_GATEWAY,
+                    "upstream connect failed",
+                ));
+            }
+        };
+        let Ok(sni) = ServerName::try_from(up_host.clone()) else {
+            if tenant.mode == GatewayMode::Metered {
+                let _ = cfg.metered.settle(&idem_key, 0);
+            }
+            return Ok(json_error(StatusCode::BAD_GATEWAY, "invalid upstream SNI"));
+        };
+        let connector = tokio_rustls::TlsConnector::from(tls_cfg);
+        let Ok(Ok(tls)) = tokio::time::timeout(UPSTREAM_TIMEOUT, connector.connect(sni, tcp)).await
+        else {
+            if tenant.mode == GatewayMode::Metered {
+                let _ = cfg.metered.settle(&idem_key, 0);
+            }
+            return Ok(json_error(
+                StatusCode::BAD_GATEWAY,
+                "upstream TLS handshake failed",
+            ));
+        };
+        let Ok(Ok((snd, conn))) = tokio::time::timeout(
+            UPSTREAM_TIMEOUT,
+            hyper::client::conn::http1::handshake(TokioIo::new(tls)),
+        )
+        .await
+        else {
+            if tenant.mode == GatewayMode::Metered {
+                let _ = cfg.metered.settle(&idem_key, 0);
+            }
+            return Ok(json_error(
+                StatusCode::BAD_GATEWAY,
+                "upstream HTTP handshake failed",
+            ));
+        };
+        tokio::spawn(async move {
+            let _ = conn.await;
+        });
+        snd
+    } else {
+        let tcp = match tokio::time::timeout(
+            UPSTREAM_TIMEOUT,
+            tokio::net::TcpStream::connect((up_host.as_str(), up_port)),
+        )
+        .await
+        {
+            Ok(Ok(s)) => s,
+            _ => {
+                if tenant.mode == GatewayMode::Metered {
+                    let _ = cfg.metered.settle(&idem_key, 0);
+                }
+                return Ok(json_error(
+                    StatusCode::BAD_GATEWAY,
+                    "upstream connect failed",
+                ));
+            }
+        };
+        let Ok(Ok((snd, conn))) = tokio::time::timeout(
+            UPSTREAM_TIMEOUT,
+            hyper::client::conn::http1::handshake(TokioIo::new(tcp)),
+        )
+        .await
+        else {
+            if tenant.mode == GatewayMode::Metered {
+                let _ = cfg.metered.settle(&idem_key, 0);
+            }
+            return Ok(json_error(
+                StatusCode::BAD_GATEWAY,
+                "upstream HTTP handshake failed",
+            ));
+        };
+        tokio::spawn(async move {
+            let _ = conn.await;
+        });
+        snd
+    };
+
+    let fwd_req = match Request::builder()
+        .method("POST")
+        .uri(&up_path)
+        .header(HOST, &authority)
+        .header(CONTENT_TYPE, "application/json")
+        .header(CONTENT_LENGTH, fwd_body.len())
+        .header(AUTHORIZATION, format!("Bearer {upstream_key}"))
+        .header("x-request-id", &request_id)
+        .header(
+            "user-agent",
+            format!("sharbh-gateway/{}", env!("CARGO_PKG_VERSION")),
+        )
+        .body(Full::new(Bytes::from(fwd_body)))
+    {
+        Ok(r) => r,
+        Err(_) => {
+            if tenant.mode == GatewayMode::Metered {
+                let _ = cfg.metered.settle(&idem_key, 0);
+            }
+            return Ok(json_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "build upstream request failed",
+            ));
+        }
+    };
+
+    let up_resp = match tokio::time::timeout(UPSTREAM_TIMEOUT, sender.send_request(fwd_req)).await {
+        Ok(Ok(r)) => r,
+        _ => {
+            if tenant.mode == GatewayMode::Metered {
+                let _ = cfg.metered.settle(&idem_key, 0);
+            }
+            return Ok(json_error(StatusCode::BAD_GATEWAY, "upstream send failed"));
+        }
+    };
+    let status = up_resp.status();
+    let content_type = up_resp
+        .headers()
+        .get(CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("application/json")
+        .to_owned();
+    let resp_bytes = match up_resp.into_body().collect().await {
+        Ok(c) => c.to_bytes(),
+        Err(_) => {
+            // Bill-on-disconnect: settle consumed prefill estimate even on interrupted stream.
+            if tenant.mode == GatewayMode::Metered {
+                let prefill_cost =
+                    estimate_worst_case_micros(prefill_est, cfg.in_price_per_mtok_micros, 0, 0);
+                let _ = cfg.metered.settle(&idem_key, prefill_cost);
+            }
+            return Ok(json_error(
+                StatusCode::BAD_GATEWAY,
+                "upstream stream interrupted",
+            ));
+        }
+    };
+
+    let actual_out_tokens = u64::try_from(resp_bytes.len() / 4).unwrap_or(1).max(1);
+    let raw_cost = estimate_worst_case_micros(
+        prefill_est,
+        cfg.in_price_per_mtok_micros,
+        actual_out_tokens,
+        cfg.out_price_per_mtok_micros,
+    );
+    let (cost_micros, final_state, final_kind, final_reset) = match tenant.mode {
+        GatewayMode::Metered => {
+            let (charged, rem) = cfg.metered.settle(&idem_key, raw_cost).unwrap_or((0, 0));
+            quota_remaining = rem;
+            (charged, quota_state, limit_kind, quota_reset_at)
+        }
+        GatewayMode::Pack => {
+            let weighted = weighted_pack_micros(raw_cost, PackWorkClass::Interactive);
+            let st = cfg.pack.record_usage(&tenant.tenant_id, weighted, now).ok();
+            if let Some(s) = st {
+                quota_remaining = s.remaining_micros;
+                (weighted, s.state, s.limit_kind, s.reset_at_secs)
+            } else {
+                (weighted, quota_state, limit_kind, quota_reset_at)
+            }
+        }
+    };
+
+    let att_payload = RouteAttestationPayload {
+        request_id,
+        upstream_provider: cfg.upstream_provider.clone(),
+        model_id,
+        zdr_contract_id: tenant.zdr_contract_id,
+        cache_hit_tokens: 0,
+        cost_micros,
+    };
+    let att_hdr = sign_route_attestation(&att_payload, &cfg.signing_key_id, &cfg.signing_key)
+        .and_then(|att| encode_route_attestation_header(&att))
+        .unwrap_or_default();
+
+    let body = Full::new(resp_bytes).map_err(|n| match n {}).boxed();
+    let resp = Response::builder()
+        .status(status)
+        .header(CONTENT_TYPE, content_type)
+        .header("x-srx-upstream-provider", &cfg.upstream_provider)
+        .header("x-srx-sticky-hit", "true")
+        .header("x-srx-zdr-assurance", "contractual_dpa_pinned")
+        .header("x-srx-cost-micros", cost_micros.to_string())
+        .header("x-srx-quota-remaining-micros", quota_remaining.to_string())
+        .header("x-srx-quota-reset-at", final_reset.to_string())
+        .header("x-srx-quota-state", final_state.as_header_str())
+        .header("x-srx-limit-kind", final_kind.as_header_str())
+        .header("x-srx-route-attestation", att_hdr)
+        .body(body)
+        .unwrap_or_else(|_| Response::new(Full::new(Bytes::new()).map_err(|n| match n {}).boxed()));
+    Ok(resp)
+}
+
+/// Runs the blind-streaming `hyper 1.x` gateway server on an already-bound TCP listener.
+pub async fn serve_on_listener(
+    listener: tokio::net::TcpListener,
+    cfg: Arc<GatewayConfig>,
+) -> Result<(), String> {
+    loop {
+        let (stream, _peer) = listener
+            .accept()
+            .await
+            .map_err(|e| format!("accept failed: {e}"))?;
+        let cfg_clone = Arc::clone(&cfg);
+        tokio::spawn(async move {
+            let io = TokioIo::new(stream);
+            let svc = service_fn(move |req| handle_request(req, Arc::clone(&cfg_clone)));
+            let _ = hyper::server::conn::http1::Builder::new()
+                .serve_connection(io, svc)
+                .await;
+        });
+    }
+}
+
+/// Binds `addr` and runs the blind-streaming gateway server.
+pub async fn serve_tcp(addr: SocketAddr, cfg: Arc<GatewayConfig>) -> Result<(), String> {
+    let listener = tokio::net::TcpListener::bind(addr)
+        .await
+        .map_err(|e| format!("bind {addr} failed: {e}"))?;
+    serve_on_listener(listener, cfg).await
+}

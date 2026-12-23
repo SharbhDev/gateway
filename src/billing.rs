@@ -1,0 +1,513 @@
+//! `metered` prepaid reservation ledger and `pack` rolling-window quota engine.
+
+use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, VecDeque};
+use std::sync::{Arc, Mutex};
+use thiserror::Error;
+
+/// Maximum concurrent streams allowed on one `pack` subscription (`ADR-0014`).
+pub const PACK_MAX_CONCURRENT_STREAMS: u32 = 2;
+/// Cache-hit billing weight in basis points (`0.1x`).
+pub const PACK_CACHE_HIT_WEIGHT_BPS: u16 = 1_000;
+/// Interactive billing weight in basis points (`1.0x`).
+pub const PACK_INTERACTIVE_WEIGHT_BPS: u16 = 10_000;
+/// Off-peak preemptible batch weight in basis points (`0.35x`).
+pub const PACK_BATCH_WEIGHT_BPS: u16 = 3_500;
+/// Amber backpressure start threshold in basis points (`75%`).
+pub const AMBER_THRESHOLD_LOW_BPS: u16 = 7_500;
+/// Amber backpressure ceiling threshold in basis points (`95%`).
+pub const AMBER_THRESHOLD_HIGH_BPS: u16 = 9_500;
+
+const WINDOW_BURST_SECS: i64 = 60;
+const WINDOW_5H_SECS: i64 = 5 * 3600;
+const WINDOW_30D_SECS: i64 = 30 * 86_400;
+const MAX_IDEMPOTENCY_ENTRIES: usize = 4_096;
+
+/// Non-colliding billing modes exposed by Sharbh Gateway (`ADR-0014`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GatewayMode {
+    Metered,
+    Pack,
+}
+
+/// Backpressure state emitted in `x-srx-quota-state`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum QuotaBackpressureState {
+    #[default]
+    Green,
+    Amber,
+    Red,
+}
+
+impl QuotaBackpressureState {
+    /// Returns the wire header string.
+    pub const fn as_header_str(self) -> &'static str {
+        match self {
+            Self::Green => "green",
+            Self::Amber => "amber",
+            Self::Red => "red",
+        }
+    }
+}
+
+/// Canonical quota window label emitted in `x-srx-limit-kind`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum QuotaWindowKind {
+    Burst,
+    Rolling5h,
+    Rolling7d,
+    Rolling30d,
+}
+
+impl QuotaWindowKind {
+    /// Returns the wire header string.
+    pub const fn as_header_str(self) -> &'static str {
+        match self {
+            Self::Burst => "burst",
+            Self::Rolling5h => "rolling_5h",
+            Self::Rolling7d => "rolling_7d",
+            Self::Rolling30d => "rolling_30d",
+        }
+    }
+}
+
+/// Workload multiplier category for `pack` accounting.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PackWorkClass {
+    CacheHit,
+    Interactive,
+    OffPeakBatch,
+}
+
+impl PackWorkClass {
+    /// Returns basis-point multiplier (`0.1x`, `1.0x`, or `0.35x`).
+    pub const fn weight_bps(self) -> u16 {
+        match self {
+            Self::CacheHit => PACK_CACHE_HIT_WEIGHT_BPS,
+            Self::Interactive => PACK_INTERACTIVE_WEIGHT_BPS,
+            Self::OffPeakBatch => PACK_BATCH_WEIGHT_BPS,
+        }
+    }
+}
+
+/// Computes weighted `wholesale_usd_micros` for a `pack` usage component.
+pub fn weighted_pack_micros(raw_wholesale_micros: u64, class: PackWorkClass) -> u64 {
+    let scaled = u128::from(raw_wholesale_micros).saturating_mul(u128::from(class.weight_bps()));
+    u64::try_from(scaled.div_ceil(10_000)).unwrap_or(u64::MAX)
+}
+
+/// Computes worst-case pre-flight reservation (`prefill_estimate + max_output * out_price`).
+pub fn estimate_worst_case_micros(
+    prefill_tokens: u64,
+    in_price_per_mtok_micros: u64,
+    max_output_tokens: u64,
+    out_price_per_mtok_micros: u64,
+) -> u64 {
+    let prefill = u128::from(prefill_tokens)
+        .saturating_mul(u128::from(in_price_per_mtok_micros))
+        .div_ceil(1_000_000);
+    let output = u128::from(max_output_tokens)
+        .saturating_mul(u128::from(out_price_per_mtok_micros))
+        .div_ceil(1_000_000);
+    u64::try_from(prefill.saturating_add(output)).unwrap_or(u64::MAX)
+}
+
+/// Errors emitted by `metered` and `pack` billing ledgers.
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
+#[non_exhaustive]
+pub enum BillingError {
+    #[error("insufficient prepaid balance: need {needed_micros}, available {available_micros}")]
+    InsufficientBalance {
+        needed_micros: u64,
+        available_micros: u64,
+    },
+    #[error("duplicate idempotency key '{key}' already active or settled")]
+    DuplicateIdempotencyKey { key: String },
+    #[error("unknown reservation id '{id}'")]
+    UnknownReservation { id: String },
+    #[error("bulk DarkFactory/Refinery wave denied on pack tier")]
+    PackBulkWaveDenied,
+    #[error("pack concurrent stream cap ({max}) reached")]
+    PackStreamLimitExceeded { max: u32 },
+    #[error("pack rolling quota exhausted ({window:?}) until {reset_at_secs}")]
+    PackQuotaExhausted {
+        window: QuotaWindowKind,
+        reset_at_secs: i64,
+    },
+    #[error("billing ledger lock poisoned")]
+    InternalLockPoisoned,
+}
+
+#[derive(Debug, Clone)]
+struct MeteredAccount {
+    balance_micros: u64,
+    reserved_micros: u64,
+}
+
+#[derive(Debug, Clone)]
+struct Reservation {
+    tenant_id: String,
+    reserved_micros: u64,
+    settled: bool,
+    settled_micros: u64,
+}
+
+#[derive(Debug, Default)]
+struct MeteredState {
+    accounts: BTreeMap<String, MeteredAccount>,
+    reservations: BTreeMap<String, Reservation>,
+    idempotency_order: VecDeque<String>,
+}
+
+/// Atomic prepaid reservation ledger with `Idempotency-Key` deduplication and bill-on-disconnect.
+#[derive(Debug, Clone, Default)]
+pub struct MeteredLedger {
+    inner: Arc<Mutex<MeteredState>>,
+}
+
+impl MeteredLedger {
+    /// Creates an empty prepaid ledger.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Credits a tenant prepaid balance in USD micros.
+    pub fn credit(&self, tenant_id: &str, amount_micros: u64) -> Result<u64, BillingError> {
+        let mut st = self
+            .inner
+            .lock()
+            .map_err(|_| BillingError::InternalLockPoisoned)?;
+        let acct = st
+            .accounts
+            .entry(tenant_id.to_owned())
+            .or_insert(MeteredAccount {
+                balance_micros: 0,
+                reserved_micros: 0,
+            });
+        acct.balance_micros = acct.balance_micros.saturating_add(amount_micros);
+        Ok(acct.balance_micros)
+    }
+
+    /// Returns currently spendable (unreserved) balance in USD micros.
+    pub fn available_micros(&self, tenant_id: &str) -> Result<u64, BillingError> {
+        let st = self
+            .inner
+            .lock()
+            .map_err(|_| BillingError::InternalLockPoisoned)?;
+        Ok(st
+            .accounts
+            .get(tenant_id)
+            .map(|a| a.balance_micros.saturating_sub(a.reserved_micros))
+            .unwrap_or(0))
+    }
+
+    /// Atomically reserves worst-case request cost under an idempotency key.
+    pub fn reserve(
+        &self,
+        tenant_id: &str,
+        idempotency_key: &str,
+        worst_case_micros: u64,
+    ) -> Result<u64, BillingError> {
+        let mut st = self
+            .inner
+            .lock()
+            .map_err(|_| BillingError::InternalLockPoisoned)?;
+        if st.reservations.contains_key(idempotency_key) {
+            return Err(BillingError::DuplicateIdempotencyKey {
+                key: idempotency_key.to_owned(),
+            });
+        }
+        let acct = st
+            .accounts
+            .get_mut(tenant_id)
+            .ok_or(BillingError::InsufficientBalance {
+                needed_micros: worst_case_micros,
+                available_micros: 0,
+            })?;
+        let available = acct.balance_micros.saturating_sub(acct.reserved_micros);
+        if available < worst_case_micros {
+            return Err(BillingError::InsufficientBalance {
+                needed_micros: worst_case_micros,
+                available_micros: available,
+            });
+        }
+        acct.reserved_micros = acct.reserved_micros.saturating_add(worst_case_micros);
+        let remaining = acct.balance_micros.saturating_sub(acct.reserved_micros);
+        if st.idempotency_order.len() >= MAX_IDEMPOTENCY_ENTRIES
+            && let Some(oldest) = st.idempotency_order.pop_front()
+            && st.reservations.get(&oldest).is_some_and(|r| r.settled)
+        {
+            st.reservations.remove(&oldest);
+        }
+        st.idempotency_order.push_back(idempotency_key.to_owned());
+        st.reservations.insert(
+            idempotency_key.to_owned(),
+            Reservation {
+                tenant_id: tenant_id.to_owned(),
+                reserved_micros: worst_case_micros,
+                settled: false,
+                settled_micros: 0,
+            },
+        );
+        Ok(remaining)
+    }
+
+    /// Settles consumed cost (normal completion or mid-stream disconnect) and refunds excess reserve.
+    pub fn settle(
+        &self,
+        idempotency_key: &str,
+        actual_consumed_micros: u64,
+    ) -> Result<(u64, u64), BillingError> {
+        let mut st = self
+            .inner
+            .lock()
+            .map_err(|_| BillingError::InternalLockPoisoned)?;
+        let res = st.reservations.get_mut(idempotency_key).ok_or_else(|| {
+            BillingError::UnknownReservation {
+                id: idempotency_key.to_owned(),
+            }
+        })?;
+        if res.settled {
+            let tenant_id = res.tenant_id.clone();
+            let settled_micros = res.settled_micros;
+            let remaining = st
+                .accounts
+                .get(&tenant_id)
+                .map(|a| a.balance_micros.saturating_sub(a.reserved_micros))
+                .unwrap_or(0);
+            return Ok((settled_micros, remaining));
+        }
+        let charge = actual_consumed_micros.min(res.reserved_micros);
+        let tenant_id = res.tenant_id.clone();
+        let reserved = res.reserved_micros;
+        res.settled = true;
+        res.settled_micros = charge;
+        let acct =
+            st.accounts
+                .get_mut(&tenant_id)
+                .ok_or_else(|| BillingError::UnknownReservation {
+                    id: idempotency_key.to_owned(),
+                })?;
+        acct.reserved_micros = acct.reserved_micros.saturating_sub(reserved);
+        acct.balance_micros = acct.balance_micros.saturating_sub(charge);
+        let remaining = acct.balance_micros.saturating_sub(acct.reserved_micros);
+        Ok((charge, remaining))
+    }
+}
+
+/// Three-layer quota limits for a monthly `pack` subscription.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PackCaps {
+    pub burst_micros: u64,
+    pub rolling_5h_micros: u64,
+    pub rolling_30d_micros: u64,
+    pub max_concurrent_streams: u32,
+}
+
+impl Default for PackCaps {
+    fn default() -> Self {
+        Self {
+            burst_micros: 500_000,
+            rolling_5h_micros: 2_500_000,
+            rolling_30d_micros: 20_000_000,
+            max_concurrent_streams: PACK_MAX_CONCURRENT_STREAMS,
+        }
+    }
+}
+
+/// Snapshot returned after admitting or recording `pack` usage.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PackQuotaStatus {
+    pub state: QuotaBackpressureState,
+    pub remaining_micros: u64,
+    pub reset_at_secs: i64,
+    pub limit_kind: QuotaWindowKind,
+}
+
+#[derive(Debug, Default)]
+struct PackTenantState {
+    events: Vec<(i64, u64)>,
+    active_streams: u32,
+}
+
+#[derive(Debug, Default)]
+struct PackState {
+    tenants: BTreeMap<String, PackTenantState>,
+}
+
+/// Rolling-window `pack` quota engine enforcing `<= 2` streams, bulk denial, and amber state.
+#[derive(Debug, Clone)]
+pub struct PackLedger {
+    caps: PackCaps,
+    inner: Arc<Mutex<PackState>>,
+}
+
+impl PackLedger {
+    /// Creates a `pack` ledger with the supplied three-layer caps.
+    pub fn new(caps: PackCaps) -> Self {
+        Self {
+            caps,
+            inner: Arc::new(Mutex::new(PackState::default())),
+        }
+    }
+
+    /// Acquires one concurrent stream slot and rejects bulk waves or exhausted windows.
+    pub fn acquire_stream(
+        &self,
+        tenant_id: &str,
+        is_bulk_wave: bool,
+        now_secs: i64,
+    ) -> Result<(StreamSlotGuard, PackQuotaStatus), BillingError> {
+        if is_bulk_wave {
+            return Err(BillingError::PackBulkWaveDenied);
+        }
+        let mut st = self
+            .inner
+            .lock()
+            .map_err(|_| BillingError::InternalLockPoisoned)?;
+        let tenant = st.tenants.entry(tenant_id.to_owned()).or_default();
+        let status = self.evaluate_locked(tenant, now_secs)?;
+        if tenant.active_streams >= self.caps.max_concurrent_streams {
+            return Err(BillingError::PackStreamLimitExceeded {
+                max: self.caps.max_concurrent_streams,
+            });
+        }
+        tenant.active_streams = tenant.active_streams.saturating_add(1);
+        let guard = StreamSlotGuard {
+            tenant_id: tenant_id.to_owned(),
+            inner: Arc::clone(&self.inner),
+        };
+        Ok((guard, status))
+    }
+
+    /// Records weighted `wholesale_usd_micros` usage and returns updated backpressure status.
+    pub fn record_usage(
+        &self,
+        tenant_id: &str,
+        weighted_micros: u64,
+        now_secs: i64,
+    ) -> Result<PackQuotaStatus, BillingError> {
+        let mut st = self
+            .inner
+            .lock()
+            .map_err(|_| BillingError::InternalLockPoisoned)?;
+        let tenant = st.tenants.entry(tenant_id.to_owned()).or_default();
+        tenant.events.push((now_secs, weighted_micros));
+        Ok(self.compute_status(tenant, now_secs))
+    }
+
+    fn evaluate_locked(
+        &self,
+        tenant: &mut PackTenantState,
+        now_secs: i64,
+    ) -> Result<PackQuotaStatus, BillingError> {
+        tenant
+            .events
+            .retain(|(ts, _)| now_secs.saturating_sub(*ts) < WINDOW_30D_SECS);
+        let (burst_used, h5_used, d30_used) = sum_windows(&tenant.events, now_secs);
+        if burst_used >= self.caps.burst_micros {
+            return Err(BillingError::PackQuotaExhausted {
+                window: QuotaWindowKind::Burst,
+                reset_at_secs: now_secs.saturating_add(WINDOW_BURST_SECS),
+            });
+        }
+        if h5_used >= self.caps.rolling_5h_micros {
+            return Err(BillingError::PackQuotaExhausted {
+                window: QuotaWindowKind::Rolling5h,
+                reset_at_secs: now_secs.saturating_add(WINDOW_5H_SECS),
+            });
+        }
+        if d30_used >= self.caps.rolling_30d_micros {
+            return Err(BillingError::PackQuotaExhausted {
+                window: QuotaWindowKind::Rolling30d,
+                reset_at_secs: now_secs.saturating_add(WINDOW_30D_SECS),
+            });
+        }
+        Ok(self.compute_status(tenant, now_secs))
+    }
+
+    fn compute_status(&self, tenant: &mut PackTenantState, now_secs: i64) -> PackQuotaStatus {
+        tenant
+            .events
+            .retain(|(ts, _)| now_secs.saturating_sub(*ts) < WINDOW_30D_SECS);
+        let (burst_used, h5_used, d30_used) = sum_windows(&tenant.events, now_secs);
+        let ratio_h5 = ratio_bps(h5_used, self.caps.rolling_5h_micros);
+        let ratio_30d = ratio_bps(d30_used, self.caps.rolling_30d_micros);
+        let ratio_burst = ratio_bps(burst_used, self.caps.burst_micros);
+        let max_ratio = ratio_h5.max(ratio_30d).max(ratio_burst);
+        let state = if max_ratio >= 10_000 {
+            QuotaBackpressureState::Red
+        } else if max_ratio >= AMBER_THRESHOLD_LOW_BPS {
+            QuotaBackpressureState::Amber
+        } else {
+            QuotaBackpressureState::Green
+        };
+        let (limit_kind, remaining_micros, reset_at_secs) = if ratio_h5 >= ratio_30d {
+            (
+                QuotaWindowKind::Rolling5h,
+                self.caps.rolling_5h_micros.saturating_sub(h5_used),
+                now_secs.saturating_add(WINDOW_5H_SECS),
+            )
+        } else {
+            (
+                QuotaWindowKind::Rolling30d,
+                self.caps.rolling_30d_micros.saturating_sub(d30_used),
+                now_secs.saturating_add(WINDOW_30D_SECS),
+            )
+        };
+        PackQuotaStatus {
+            state,
+            remaining_micros,
+            reset_at_secs,
+            limit_kind,
+        }
+    }
+}
+
+/// RAII guard releasing one concurrent `pack` stream slot on completion or disconnect.
+pub struct StreamSlotGuard {
+    tenant_id: String,
+    inner: Arc<Mutex<PackState>>,
+}
+
+impl Drop for StreamSlotGuard {
+    fn drop(&mut self) {
+        if let Ok(mut st) = self.inner.lock()
+            && let Some(tenant) = st.tenants.get_mut(&self.tenant_id)
+        {
+            tenant.active_streams = tenant.active_streams.saturating_sub(1);
+        }
+    }
+}
+
+fn sum_windows(events: &[(i64, u64)], now_secs: i64) -> (u64, u64, u64) {
+    let mut burst = 0u64;
+    let mut h5 = 0u64;
+    let mut d30 = 0u64;
+    for &(ts, micros) in events {
+        let age = now_secs.saturating_sub(ts);
+        if age < WINDOW_30D_SECS {
+            d30 = d30.saturating_add(micros);
+        }
+        if age < WINDOW_5H_SECS {
+            h5 = h5.saturating_add(micros);
+        }
+        if age < WINDOW_BURST_SECS {
+            burst = burst.saturating_add(micros);
+        }
+    }
+    (burst, h5, d30)
+}
+
+fn ratio_bps(used: u64, cap: u64) -> u16 {
+    if cap == 0 {
+        return 10_000;
+    }
+    let bps = u128::from(used)
+        .saturating_mul(10_000)
+        .div_ceil(u128::from(cap));
+    u16::try_from(bps.min(10_000)).unwrap_or(10_000)
+}
