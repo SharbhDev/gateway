@@ -1,0 +1,10 @@
+# Protected licensing, governance, CI, and signing paths
+/LICENSE @sarvex
+/NOTICE @sarvex
+/DCO @sarvex
+/TRADEMARKS.md @sarvex
+/REUSE.toml @sarvex
+/Cargo.toml @sarvex
+/.srx/allowed_signers @sarvex
+/.github/workflows/ @sarvex
+* @sarvex

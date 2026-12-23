@@ -1,0 +1,6 @@
+version = 1
+
+[[annotations]]
+path = ["Cargo.toml", "Cargo.lock", "VERSION", "deny.toml", "src/*.rs", "tests/*.rs", "README.md", "SECURITY.md", "NOTICE", "DCO", "TRADEMARKS.md", ".github/CODEOWNERS", ".github/workflows/ci.yml", ".srx/allowed_signers"]
+SPDX-FileCopyrightText = "2026 Sarvex Jatasra"
+SPDX-License-Identifier = "Apache-2.0"

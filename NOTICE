@@ -1,18 +1,9 @@
-# Third-Party Notices — Sharbh Gateway
+Sharbh Gateway
+Copyright 2026 Sarvex Jatasra
 
-Sharbh Gateway is licensed under the MIT License (`LICENSE`). It links or compiles the third-party crates listed below under scoped license exceptions in `deny.toml`.
+This product is licensed under the Apache License, Version 2.0 (LICENSE).
 
-## `ring` (`MIT AND ISC AND OpenSSL`)
-
-* **License:** `MIT AND ISC AND OpenSSL` (clarified in `deny.toml` via `LICENSE` hash `0xbd0eed23`).
-* **Use:** Transitive cryptographic backend for `rustls` TLS.
-
-## `webpki-roots` (`CDLA-Permissive-2.0`)
-
-* **License:** `CDLA-Permissive-2.0` (`>= 0.26.11` only; older `MPL-2.0` versions are denied).
-* **Use:** Transitive root CA certificates for `rustls`.
-
-## `unicode-ident` (`Unicode-3.0`)
-
-* **License:** `Unicode-3.0` (data-table crate, transitive via `proc-macro2`/`syn`).
-* **Attribution:** Copyright Unicode, Inc. Used under the Unicode License v3.
+Third-party attributions:
+- ring (MIT AND ISC AND OpenSSL): transitive TLS cryptography backend for rustls.
+- webpki-roots (CDLA-Permissive-2.0, >= 0.26.11): transitive root CA certificates for rustls.
+- unicode-ident (Unicode-3.0): transitive Unicode data-table crate. Copyright Unicode, Inc.

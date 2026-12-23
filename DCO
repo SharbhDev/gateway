@@ -1,0 +1,12 @@
+Developer Certificate of Origin
+Version 1.1
+
+Canonical text: https://developercertificate.org/
+
+By adding a `Signed-off-by: Name <email>` line to a commit message, the
+contributor certifies the terms of the Developer Certificate of Origin
+Version 1.1 (a) through (d): the contribution is created in whole or
+in part by the contributor with the right to submit it under this
+repository open-source license (`Apache-2.0`, or `Apache-2.0 WITH
+LLVM-exception` for `sn-base`), or is based on previous work under a
+compatible license, and is maintained publicly with this record.

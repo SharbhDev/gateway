@@ -2,12 +2,12 @@
 
 * **Author:** Sarvex ☠ Jatasra (`sarvex.jatasra@gmail.com`)
 * **Version:** `0.0.1`
-* **Status:** Active (self-hostable `MIT` scaffold; hosted SaaS gated post-`v0.1.0` GA)
+* **Status:** Active (self-hostable `Apache-2.0` scaffold; hosted SaaS gated post-`v0.1.0` GA)
 * **Standard:** ASD-STE100 Issue 9
 
 ## Overview
 
-`SharbhDev/gateway` builds `srx-gateway`, a stateless pure-Rust (`MIT`) inference router designed for Sharbh (`ADR-0014`).
+`SharbhDev/gateway` builds `srx-gateway`, a stateless pure-Rust (`Apache-2.0`) inference router designed for Sharbh (`ADR-0014`).
 It provides two non-colliding billing modes:
 
 * **`metered`:** Prepaid pay-as-you-go with atomic pre-flight worst-case reservations, `Idempotency-Key` deduplication, and bill-on-disconnect settlement.
