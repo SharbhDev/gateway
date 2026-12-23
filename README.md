@@ -84,6 +84,14 @@ Start the self-hosted server:
 srx-gateway serve --config ./gateway.json
 ```
 
+Run one configured temperature-0 canary probe and print its JSON verdict:
+
+```text
+srx-gateway canary-once --config ./gateway.json
+```
+
+Optional `"canary"` block in `gateway.json` enables periodic background probing during `serve` (`interval_secs` floor `10`, automatic quarantine on degraded/corrupted/unreachable responses and recovery on healthy responses).
+
 Run the verification suite:
 
 ```text

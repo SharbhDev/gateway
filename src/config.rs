@@ -1,7 +1,7 @@
 //! Fail-closed self-host JSON configuration loader and secret-env resolver for `srx-gateway`.
 
 use crate::billing::{GatewayMode, MeteredLedger, PackCaps, PackLedger};
-use crate::canary::HostHealthRegistry;
+use crate::canary::{CanaryScheduleConfig, HostHealthRegistry};
 use crate::privacy::{RiskTier, TenantRegistry, UpstreamKeyShards};
 use crate::server::GatewayConfig;
 use ed25519_dalek::SigningKey;
@@ -65,6 +65,8 @@ pub struct GatewayFileConfig {
     pub pack_caps: PackCaps,
     pub tenants: Vec<TenantFileEntry>,
     pub upstream_shards: BTreeMap<RiskTier, String>,
+    #[serde(default)]
+    pub canary: Option<CanaryScheduleConfig>,
 }
 
 /// One tenant entry in [`GatewayFileConfig`]. Set strictly one of `key_sha256` or `token_env`.
@@ -172,11 +174,11 @@ where
     Ok(SigningKey::from_bytes(&seed_bytes))
 }
 
-/// Loads a self-hosted [`GatewayConfig`] using `env_lookup` for secret environment variables.
-pub fn load_gateway_config_with_env<F>(
+/// Loads a self-hosted [`GatewayConfig`] and optional [`CanaryScheduleConfig`].
+pub fn load_gateway_runtime_with_env<F>(
     path: &Path,
     env_lookup: F,
-) -> Result<(SocketAddr, GatewayConfig), GatewayConfigError>
+) -> Result<(SocketAddr, GatewayConfig, Option<CanaryScheduleConfig>), GatewayConfigError>
 where
     F: Fn(&str) -> Option<String>,
 {
@@ -303,6 +305,28 @@ where
         }
     }
 
+    if let Some(ref canary) = file_cfg.canary
+        && canary.enabled
+    {
+        if key_shards.key_for(canary.risk_tier).is_none() {
+            return Err(GatewayConfigError::MissingUpstreamShard {
+                tier: canary.risk_tier,
+            });
+        }
+        let _ = decode_hex_32(
+            &canary.expected_canonical_sha256,
+            "canary.expected_canonical_sha256",
+        )?;
+        if canary.probe_id.trim().is_empty()
+            || canary.model_id.trim().is_empty()
+            || canary.prompt.trim().is_empty()
+        {
+            return Err(GatewayConfigError::InvalidConfig {
+                detail: "canary probe_id, model_id, and prompt must not be empty".to_owned(),
+            });
+        }
+    }
+
     let cfg = GatewayConfig {
         upstream_base_url: file_cfg.upstream_base_url,
         upstream_provider: file_cfg.upstream_provider,
@@ -317,6 +341,25 @@ where
         in_price_per_mtok_micros: file_cfg.in_price_per_mtok_micros,
         out_price_per_mtok_micros: file_cfg.out_price_per_mtok_micros,
     };
+    Ok((listen, cfg, file_cfg.canary))
+}
+
+/// Loads a self-hosted [`GatewayConfig`] and optional [`CanaryScheduleConfig`] from process env.
+pub fn load_gateway_runtime(
+    path: &Path,
+) -> Result<(SocketAddr, GatewayConfig, Option<CanaryScheduleConfig>), GatewayConfigError> {
+    load_gateway_runtime_with_env(path, |k| std::env::var(k).ok())
+}
+
+/// Loads a self-hosted [`GatewayConfig`] using `env_lookup` for secret environment variables.
+pub fn load_gateway_config_with_env<F>(
+    path: &Path,
+    env_lookup: F,
+) -> Result<(SocketAddr, GatewayConfig), GatewayConfigError>
+where
+    F: Fn(&str) -> Option<String>,
+{
+    let (listen, cfg, _canary) = load_gateway_runtime_with_env(path, env_lookup)?;
     Ok((listen, cfg))
 }
 

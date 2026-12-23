@@ -1,9 +1,14 @@
-//! Temperature-0 quantization canary evaluator and automatic host quarantine registry.
+//! Temperature-0 quantization canary evaluator, schedule config, and host quarantine registry.
 
+use crate::privacy::RiskTier;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex};
+
+const fn default_canary_interval_secs() -> u64 {
+    300
+}
 
 /// Health verdict returned after evaluating a deterministic canary probe.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -21,6 +26,22 @@ pub struct CanaryProbeSpec {
     pub probe_id: String,
     pub upstream_provider: String,
     pub model_id: String,
+    pub required_json_keys: Vec<String>,
+    pub expected_canonical_sha256: String,
+}
+
+/// Declarative configuration for periodic live temperature-0 canary probes.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CanaryScheduleConfig {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default = "default_canary_interval_secs")]
+    pub interval_secs: u64,
+    pub risk_tier: RiskTier,
+    pub probe_id: String,
+    pub model_id: String,
+    pub prompt: String,
     pub required_json_keys: Vec<String>,
     pub expected_canonical_sha256: String,
 }
@@ -43,6 +64,30 @@ fn sha256_hex(bytes: &[u8]) -> String {
         .iter()
         .map(|b| format!("{b:02x}"))
         .collect()
+}
+
+/// Extracts assistant text from OpenAI Chat Completions or Responses API JSON payloads.
+pub fn extract_assistant_content(body: &[u8]) -> Option<String> {
+    let val: serde_json::Value = serde_json::from_slice(body).ok()?;
+    if let Some(s) = val
+        .get("choices")
+        .and_then(|c| c.get(0))
+        .and_then(|c0| c0.get("message"))
+        .and_then(|m| m.get("content"))
+        .and_then(|c| c.as_str())
+    {
+        return Some(s.to_owned());
+    }
+    if let Some(s) = val.get("output_text").and_then(|t| t.as_str()) {
+        return Some(s.to_owned());
+    }
+    val.get("output")
+        .and_then(|o| o.get(0))
+        .and_then(|o0| o0.get("content"))
+        .and_then(|c| c.get(0))
+        .and_then(|c0| c0.get("text"))
+        .and_then(|t| t.as_str())
+        .map(str::to_owned)
 }
 
 /// Evaluates raw temperature-0 canary output for JSON integrity and silent quantization drift.
@@ -83,6 +128,7 @@ pub fn evaluate_canary_response(
 #[derive(Debug, Clone, Default)]
 pub struct HostHealthRegistry {
     quarantined: Arc<Mutex<BTreeSet<String>>>,
+    last_records: Arc<Mutex<BTreeMap<String, CanaryProbeRecord>>>,
 }
 
 impl HostHealthRegistry {
@@ -105,6 +151,9 @@ impl HostHealthRegistry {
                 }
             }
         }
+        if let Ok(mut map) = self.last_records.lock() {
+            map.insert(record.upstream_provider.clone(), record.clone());
+        }
     }
 
     /// Returns `true` when `provider` is currently quarantined.
@@ -112,5 +161,13 @@ impl HostHealthRegistry {
         self.quarantined
             .lock()
             .is_ok_and(|set| set.contains(provider))
+    }
+
+    /// Returns the most recent canary probe record recorded for `provider`.
+    pub fn last_record(&self, provider: &str) -> Option<CanaryProbeRecord> {
+        self.last_records
+            .lock()
+            .ok()
+            .and_then(|map| map.get(provider).cloned())
     }
 }

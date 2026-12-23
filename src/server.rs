@@ -7,7 +7,10 @@ use crate::billing::{
     BillingError, GatewayMode, MeteredLedger, PackLedger, PackWorkClass, QuotaBackpressureState,
     QuotaWindowKind, estimate_worst_case_micros, weighted_pack_micros,
 };
-use crate::canary::HostHealthRegistry;
+use crate::canary::{
+    CanaryProbeRecord, CanaryProbeSpec, CanaryProbeVerdict, CanaryScheduleConfig,
+    HostHealthRegistry, evaluate_canary_response, extract_assistant_content,
+};
 use crate::privacy::{TenantRegistry, UpstreamKeyShards, derive_prompt_cache_key};
 use bytes::Bytes;
 use ed25519_dalek::SigningKey;
@@ -141,7 +144,9 @@ async fn handle_request(
 ) -> Result<Response<RespBody>, hyper::Error> {
     let path = req.uri().path().to_owned();
     if path == "/healthz" {
-        let body = Full::new(Bytes::from_static(br#"{"status":"ok"}"#))
+        let quarantined = cfg.health.is_quarantined(&cfg.upstream_provider);
+        let payload = format!(r#"{{"status":"ok","quarantined":{quarantined}}}"#);
+        let body = Full::new(Bytes::from(payload))
             .map_err(|never| match never {})
             .boxed();
         return Ok(Response::builder()
@@ -298,167 +303,23 @@ async fn handle_request(
         },
     };
 
-    let (is_tls, up_host, up_port, up_prefix) = match parse_upstream_url(&cfg.upstream_base_url) {
-        Ok(u) => u,
-        Err(err) => {
+    let up_result = post_upstream_json(
+        &cfg.upstream_base_url,
+        &path,
+        &upstream_key,
+        fwd_body,
+        &request_id,
+    )
+    .await;
+    let (status, content_type, resp_bytes) = match up_result {
+        Ok(triple) => triple,
+        Err(UpstreamPostError::BeforeResponse(msg)) => {
             if tenant.mode == GatewayMode::Metered {
                 let _ = cfg.metered.settle(&idem_key, 0);
             }
-            return Ok(json_error(StatusCode::BAD_GATEWAY, &err));
+            return Ok(json_error(StatusCode::BAD_GATEWAY, &msg));
         }
-    };
-    let up_path = format!("{up_prefix}{path}");
-    let authority = if (is_tls && up_port == 443) || (!is_tls && up_port == 80) {
-        up_host.clone()
-    } else {
-        format!("{up_host}:{up_port}")
-    };
-
-    let mut sender = if is_tls {
-        let tls_cfg = match build_rustls_config() {
-            Ok(c) => c,
-            Err(e) => {
-                if tenant.mode == GatewayMode::Metered {
-                    let _ = cfg.metered.settle(&idem_key, 0);
-                }
-                return Ok(json_error(StatusCode::BAD_GATEWAY, &e));
-            }
-        };
-        let tcp = match tokio::time::timeout(
-            UPSTREAM_TIMEOUT,
-            tokio::net::TcpStream::connect((up_host.as_str(), up_port)),
-        )
-        .await
-        {
-            Ok(Ok(s)) => s,
-            _ => {
-                if tenant.mode == GatewayMode::Metered {
-                    let _ = cfg.metered.settle(&idem_key, 0);
-                }
-                return Ok(json_error(
-                    StatusCode::BAD_GATEWAY,
-                    "upstream connect failed",
-                ));
-            }
-        };
-        let Ok(sni) = ServerName::try_from(up_host.clone()) else {
-            if tenant.mode == GatewayMode::Metered {
-                let _ = cfg.metered.settle(&idem_key, 0);
-            }
-            return Ok(json_error(StatusCode::BAD_GATEWAY, "invalid upstream SNI"));
-        };
-        let connector = tokio_rustls::TlsConnector::from(tls_cfg);
-        let Ok(Ok(tls)) = tokio::time::timeout(UPSTREAM_TIMEOUT, connector.connect(sni, tcp)).await
-        else {
-            if tenant.mode == GatewayMode::Metered {
-                let _ = cfg.metered.settle(&idem_key, 0);
-            }
-            return Ok(json_error(
-                StatusCode::BAD_GATEWAY,
-                "upstream TLS handshake failed",
-            ));
-        };
-        let Ok(Ok((snd, conn))) = tokio::time::timeout(
-            UPSTREAM_TIMEOUT,
-            hyper::client::conn::http1::handshake(TokioIo::new(tls)),
-        )
-        .await
-        else {
-            if tenant.mode == GatewayMode::Metered {
-                let _ = cfg.metered.settle(&idem_key, 0);
-            }
-            return Ok(json_error(
-                StatusCode::BAD_GATEWAY,
-                "upstream HTTP handshake failed",
-            ));
-        };
-        tokio::spawn(async move {
-            let _ = conn.await;
-        });
-        snd
-    } else {
-        let tcp = match tokio::time::timeout(
-            UPSTREAM_TIMEOUT,
-            tokio::net::TcpStream::connect((up_host.as_str(), up_port)),
-        )
-        .await
-        {
-            Ok(Ok(s)) => s,
-            _ => {
-                if tenant.mode == GatewayMode::Metered {
-                    let _ = cfg.metered.settle(&idem_key, 0);
-                }
-                return Ok(json_error(
-                    StatusCode::BAD_GATEWAY,
-                    "upstream connect failed",
-                ));
-            }
-        };
-        let Ok(Ok((snd, conn))) = tokio::time::timeout(
-            UPSTREAM_TIMEOUT,
-            hyper::client::conn::http1::handshake(TokioIo::new(tcp)),
-        )
-        .await
-        else {
-            if tenant.mode == GatewayMode::Metered {
-                let _ = cfg.metered.settle(&idem_key, 0);
-            }
-            return Ok(json_error(
-                StatusCode::BAD_GATEWAY,
-                "upstream HTTP handshake failed",
-            ));
-        };
-        tokio::spawn(async move {
-            let _ = conn.await;
-        });
-        snd
-    };
-
-    let fwd_req = match Request::builder()
-        .method("POST")
-        .uri(&up_path)
-        .header(HOST, &authority)
-        .header(CONTENT_TYPE, "application/json")
-        .header(CONTENT_LENGTH, fwd_body.len())
-        .header(AUTHORIZATION, format!("Bearer {upstream_key}"))
-        .header("x-request-id", &request_id)
-        .header(
-            "user-agent",
-            format!("sharbh-gateway/{}", env!("CARGO_PKG_VERSION")),
-        )
-        .body(Full::new(Bytes::from(fwd_body)))
-    {
-        Ok(r) => r,
-        Err(_) => {
-            if tenant.mode == GatewayMode::Metered {
-                let _ = cfg.metered.settle(&idem_key, 0);
-            }
-            return Ok(json_error(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "build upstream request failed",
-            ));
-        }
-    };
-
-    let up_resp = match tokio::time::timeout(UPSTREAM_TIMEOUT, sender.send_request(fwd_req)).await {
-        Ok(Ok(r)) => r,
-        _ => {
-            if tenant.mode == GatewayMode::Metered {
-                let _ = cfg.metered.settle(&idem_key, 0);
-            }
-            return Ok(json_error(StatusCode::BAD_GATEWAY, "upstream send failed"));
-        }
-    };
-    let status = up_resp.status();
-    let content_type = up_resp
-        .headers()
-        .get(CONTENT_TYPE)
-        .and_then(|v| v.to_str().ok())
-        .unwrap_or("application/json")
-        .to_owned();
-    let resp_bytes = match up_resp.into_body().collect().await {
-        Ok(c) => c.to_bytes(),
-        Err(_) => {
+        Err(UpstreamPostError::BodyInterrupted) => {
             // Bill-on-disconnect: settle consumed prefill estimate even on interrupted stream.
             if tenant.mode == GatewayMode::Metered {
                 let prefill_cost =
@@ -525,6 +386,199 @@ async fn handle_request(
         .body(body)
         .unwrap_or_else(|_| Response::new(Full::new(Bytes::new()).map_err(|n| match n {}).boxed()));
     Ok(resp)
+}
+
+enum UpstreamPostError {
+    BeforeResponse(String),
+    BodyInterrupted,
+}
+
+async fn post_upstream_json(
+    upstream_base_url: &str,
+    path: &str,
+    api_key: &str,
+    body: Vec<u8>,
+    request_id: &str,
+) -> Result<(StatusCode, String, Bytes), UpstreamPostError> {
+    let (is_tls, up_host, up_port, up_prefix) =
+        parse_upstream_url(upstream_base_url).map_err(UpstreamPostError::BeforeResponse)?;
+    let up_path = format!("{up_prefix}{path}");
+    let authority = if (is_tls && up_port == 443) || (!is_tls && up_port == 80) {
+        up_host.clone()
+    } else {
+        format!("{up_host}:{up_port}")
+    };
+
+    let mut sender = if is_tls {
+        let tls_cfg = build_rustls_config().map_err(UpstreamPostError::BeforeResponse)?;
+        let tcp = tokio::time::timeout(
+            UPSTREAM_TIMEOUT,
+            tokio::net::TcpStream::connect((up_host.as_str(), up_port)),
+        )
+        .await
+        .map_err(|_| UpstreamPostError::BeforeResponse("upstream connect timed out".to_owned()))?
+        .map_err(|_| UpstreamPostError::BeforeResponse("upstream connect failed".to_owned()))?;
+        let sni = ServerName::try_from(up_host.clone())
+            .map_err(|_| UpstreamPostError::BeforeResponse("invalid upstream SNI".to_owned()))?;
+        let connector = tokio_rustls::TlsConnector::from(tls_cfg);
+        let tls = tokio::time::timeout(UPSTREAM_TIMEOUT, connector.connect(sni, tcp))
+            .await
+            .map_err(|_| UpstreamPostError::BeforeResponse("upstream TLS timed out".to_owned()))?
+            .map_err(|_| {
+                UpstreamPostError::BeforeResponse("upstream TLS handshake failed".to_owned())
+            })?;
+        let (snd, conn) = tokio::time::timeout(
+            UPSTREAM_TIMEOUT,
+            hyper::client::conn::http1::handshake(TokioIo::new(tls)),
+        )
+        .await
+        .map_err(|_| UpstreamPostError::BeforeResponse("upstream HTTP timed out".to_owned()))?
+        .map_err(|_| {
+            UpstreamPostError::BeforeResponse("upstream HTTP handshake failed".to_owned())
+        })?;
+        tokio::spawn(async move {
+            let _ = conn.await;
+        });
+        snd
+    } else {
+        let tcp = tokio::time::timeout(
+            UPSTREAM_TIMEOUT,
+            tokio::net::TcpStream::connect((up_host.as_str(), up_port)),
+        )
+        .await
+        .map_err(|_| UpstreamPostError::BeforeResponse("upstream connect timed out".to_owned()))?
+        .map_err(|_| UpstreamPostError::BeforeResponse("upstream connect failed".to_owned()))?;
+        let (snd, conn) = tokio::time::timeout(
+            UPSTREAM_TIMEOUT,
+            hyper::client::conn::http1::handshake(TokioIo::new(tcp)),
+        )
+        .await
+        .map_err(|_| UpstreamPostError::BeforeResponse("upstream HTTP timed out".to_owned()))?
+        .map_err(|_| {
+            UpstreamPostError::BeforeResponse("upstream HTTP handshake failed".to_owned())
+        })?;
+        tokio::spawn(async move {
+            let _ = conn.await;
+        });
+        snd
+    };
+
+    let req = Request::builder()
+        .method("POST")
+        .uri(&up_path)
+        .header(HOST, &authority)
+        .header(CONTENT_TYPE, "application/json")
+        .header(CONTENT_LENGTH, body.len())
+        .header(AUTHORIZATION, format!("Bearer {api_key}"))
+        .header("x-request-id", request_id)
+        .header(
+            "user-agent",
+            format!("sharbh-gateway/{}", env!("CARGO_PKG_VERSION")),
+        )
+        .body(Full::new(Bytes::from(body)))
+        .map_err(|_| {
+            UpstreamPostError::BeforeResponse("build upstream request failed".to_owned())
+        })?;
+
+    let up_resp = tokio::time::timeout(UPSTREAM_TIMEOUT, sender.send_request(req))
+        .await
+        .map_err(|_| UpstreamPostError::BeforeResponse("upstream send timed out".to_owned()))?
+        .map_err(|_| UpstreamPostError::BeforeResponse("upstream send failed".to_owned()))?;
+    let status = up_resp.status();
+    let content_type = up_resp
+        .headers()
+        .get(CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("application/json")
+        .to_owned();
+    let resp_bytes = up_resp
+        .into_body()
+        .collect()
+        .await
+        .map_err(|_| UpstreamPostError::BodyInterrupted)?
+        .to_bytes();
+    Ok((status, content_type, resp_bytes))
+}
+
+/// Runs one deterministic temperature-0 canary probe and updates `cfg.health`.
+pub async fn run_canary_probe_once(
+    cfg: &GatewayConfig,
+    schedule: &CanaryScheduleConfig,
+) -> CanaryProbeRecord {
+    let checked = now_utc_secs();
+    let failed_record = |verdict: CanaryProbeVerdict| CanaryProbeRecord {
+        upstream_provider: cfg.upstream_provider.clone(),
+        model_id: schedule.model_id.clone(),
+        probe_id: schedule.probe_id.clone(),
+        verdict,
+        expected_sha256: schedule.expected_canonical_sha256.clone(),
+        actual_sha256: String::new(),
+        checked_utc_secs: checked,
+    };
+    let Some(api_key) = cfg.key_shards.key_for(schedule.risk_tier) else {
+        let rec = failed_record(CanaryProbeVerdict::Unreachable);
+        cfg.health.record_probe(&rec);
+        return rec;
+    };
+    let body = serde_json::json!({
+        "model": schedule.model_id,
+        "temperature": 0,
+        "max_tokens": 256,
+        "messages": [{"role": "user", "content": schedule.prompt}],
+    });
+    let body_bytes = serde_json::to_vec(&body).unwrap_or_default();
+    let request_id = format!("canary_{}", next_request_id());
+    let (status, _ct, resp_bytes) = match post_upstream_json(
+        &cfg.upstream_base_url,
+        "/v1/chat/completions",
+        api_key,
+        body_bytes,
+        &request_id,
+    )
+    .await
+    {
+        Ok(triple) => triple,
+        Err(_) => {
+            let rec = failed_record(CanaryProbeVerdict::Unreachable);
+            cfg.health.record_probe(&rec);
+            return rec;
+        }
+    };
+    if !status.is_success() {
+        let rec = failed_record(CanaryProbeVerdict::Unreachable);
+        cfg.health.record_probe(&rec);
+        return rec;
+    }
+    let Some(content) = extract_assistant_content(&resp_bytes) else {
+        let rec = failed_record(CanaryProbeVerdict::FormatCorrupted);
+        cfg.health.record_probe(&rec);
+        return rec;
+    };
+    let spec = CanaryProbeSpec {
+        probe_id: schedule.probe_id.clone(),
+        upstream_provider: cfg.upstream_provider.clone(),
+        model_id: schedule.model_id.clone(),
+        required_json_keys: schedule.required_json_keys.clone(),
+        expected_canonical_sha256: schedule.expected_canonical_sha256.clone(),
+    };
+    let record = evaluate_canary_response(&spec, &content, checked);
+    cfg.health.record_probe(&record);
+    record
+}
+
+/// Spawns a periodic background task running temperature-0 canary probes immediately and on interval.
+pub fn spawn_canary_scheduler(
+    cfg: Arc<GatewayConfig>,
+    schedule: CanaryScheduleConfig,
+) -> tokio::task::JoinHandle<()> {
+    let period = Duration::from_secs(schedule.interval_secs.max(10));
+    tokio::spawn(async move {
+        let mut ticker = tokio::time::interval(period);
+        loop {
+            ticker.tick().await;
+            let _ = run_canary_probe_once(&cfg, &schedule).await;
+        }
+    })
 }
 
 /// Runs the blind-streaming `hyper 1.x` gateway server on an already-bound TCP listener.

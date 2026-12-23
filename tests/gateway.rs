@@ -8,14 +8,15 @@ use gateway::billing::{
     QuotaBackpressureState, estimate_worst_case_micros, weighted_pack_micros,
 };
 use gateway::canary::{
-    CanaryProbeSpec, CanaryProbeVerdict, HostHealthRegistry, evaluate_canary_response,
+    CanaryProbeSpec, CanaryProbeVerdict, CanaryScheduleConfig, HostHealthRegistry,
+    evaluate_canary_response,
 };
 use gateway::config::{
     GatewayConfigError, GatewayFileConfig, TenantFileEntry, load_gateway_config_with_env,
     verifying_key_hex,
 };
 use gateway::privacy::{RiskTier, TenantRegistry, UpstreamKeyShards, derive_prompt_cache_key};
-use gateway::server::{GatewayConfig, serve_on_listener};
+use gateway::server::{GatewayConfig, run_canary_probe_once, serve_on_listener};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex};
@@ -353,6 +354,7 @@ async fn self_host_config_loader_enforces_secrets_permissions_and_serves_live() 
             },
         ],
         upstream_shards,
+        canary: None,
     };
     let cfg_json =
         serde_json::to_string_pretty(&file_cfg).unwrap_or_else(|e| panic!("serialize cfg: {e}"));
@@ -465,7 +467,8 @@ async fn self_host_config_loader_enforces_secrets_permissions_and_serves_live() 
     let mut hc_resp = String::new();
     let _ = hc.read_to_string(&mut hc_resp).await;
     assert!(hc_resp.to_ascii_lowercase().starts_with("http/1.1 200 ok"));
-    assert!(hc_resp.contains(r#"{"status":"ok"}"#));
+    assert!(hc_resp.contains(r#""status":"ok""#));
+    assert!(hc_resp.contains(r#""quarantined":false"#));
 
     // Requests with Cookie headers are rejected with 400 Bad Request.
     let mut cc = tokio::net::TcpStream::connect(gw_addr)
@@ -546,6 +549,7 @@ fn cli_check_and_pubkey_subcommands_work_with_env() {
             initial_credit_micros: 0,
         }],
         upstream_shards,
+        canary: None,
     };
     let cfg_path = dir.join("gateway.json");
     std::fs::write(
@@ -593,4 +597,148 @@ fn cli_check_and_pubkey_subcommands_work_with_env() {
     );
 
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn live_canary_probe_quarantines_and_recovers_gateway_route() {
+    let expected_json = r#"{"ok":true,"sum":4}"#;
+    let expected_sha: String = Sha256::digest(expected_json.as_bytes())
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+
+    let up_listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .unwrap_or_else(|e| panic!("bind mock up: {e}"));
+    let up_addr = up_listener
+        .local_addr()
+        .unwrap_or_else(|e| panic!("up addr: {e}"));
+    tokio::spawn(async move {
+        for body in [
+            r#"{"choices":[{"message":{"content":"{\"ok\":true,\"sum\":5}"}}]}"#,
+            r#"{"choices":[{"message":{"content":"{\"ok\":true,\"sum\":4}"}}]}"#,
+            r#"{"id":"ok","choices":[{"message":{"content":"recovered"}}]}"#,
+        ] {
+            if let Ok((mut sock, _)) = up_listener.accept().await {
+                let mut buf = vec![0u8; 4096];
+                let _ = sock.read(&mut buf).await;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+            }
+        }
+    });
+
+    let mut tenants = TenantRegistry::new();
+    tenants.register_key(
+        "t-canary",
+        "srx_gw_canary_secret_1",
+        GatewayMode::Pack,
+        RiskTier::Vetted,
+        "dpa-canary",
+    );
+    let mut shards = UpstreamKeyShards::new();
+    shards.insert(RiskTier::Vetted, "up_canary_key");
+    let cfg = Arc::new(GatewayConfig {
+        upstream_base_url: format!("http://{up_addr}"),
+        upstream_provider: "together".to_owned(),
+        signing_key_id: "gw-canary-1".to_owned(),
+        signing_key: SigningKey::from_bytes(&[0x33u8; 32]),
+        hmac_secret: Zeroizing::new(b"canary-hmac-secret-123456".to_vec()),
+        tenants,
+        key_shards: shards,
+        metered: MeteredLedger::new(),
+        pack: PackLedger::new(PackCaps::default()),
+        health: HostHealthRegistry::new(),
+        in_price_per_mtok_micros: 100_000,
+        out_price_per_mtok_micros: 200_000,
+    });
+    let schedule = CanaryScheduleConfig {
+        enabled: true,
+        interval_secs: 60,
+        risk_tier: RiskTier::Vetted,
+        probe_id: "json-sum-v1".to_owned(),
+        model_id: "deepseek-ai/DeepSeek-V3".to_owned(),
+        prompt: "Return {\"ok\":true,\"sum\":4}".to_owned(),
+        required_json_keys: vec!["ok".to_owned(), "sum".to_owned()],
+        expected_canonical_sha256: expected_sha,
+    };
+
+    let gw_listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .unwrap_or_else(|e| panic!("bind gw: {e}"));
+    let gw_addr = gw_listener
+        .local_addr()
+        .unwrap_or_else(|e| panic!("gw addr: {e}"));
+    let gw_cfg = Arc::clone(&cfg);
+    tokio::spawn(async move {
+        let _ = serve_on_listener(gw_listener, gw_cfg).await;
+    });
+
+    // 1. Degraded canary quarantines host.
+    let r1 = run_canary_probe_once(&cfg, &schedule).await;
+    assert_eq!(r1.verdict, CanaryProbeVerdict::QuantizationDegraded);
+    assert!(cfg.health.is_quarantined("together"));
+    assert_eq!(
+        cfg.health.last_record("together").map(|r| r.verdict),
+        Some(CanaryProbeVerdict::QuantizationDegraded)
+    );
+
+    // 2. Quarantined host returns 503 on inference and quarantined=true on /healthz.
+    let mut hc = tokio::net::TcpStream::connect(gw_addr)
+        .await
+        .unwrap_or_else(|e| panic!("connect hc: {e}"));
+    hc.write_all(
+        format!("GET /healthz HTTP/1.1\r\nHost: {gw_addr}\r\nConnection: close\r\n\r\n").as_bytes(),
+    )
+    .await
+    .unwrap_or_else(|e| panic!("write hc: {e}"));
+    let mut hc_resp = String::new();
+    let _ = hc.read_to_string(&mut hc_resp).await;
+    assert!(hc_resp.contains(r#""quarantined":true"#));
+
+    let mut blocked = tokio::net::TcpStream::connect(gw_addr)
+        .await
+        .unwrap_or_else(|e| panic!("connect blocked: {e}"));
+    blocked
+        .write_all(
+            format!(
+                "POST /v1/chat/completions HTTP/1.1\r\nHost: {gw_addr}\r\nAuthorization: Bearer srx_gw_canary_secret_1\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            )
+            .as_bytes(),
+        )
+        .await
+        .unwrap_or_else(|e| panic!("write blocked: {e}"));
+    let mut blocked_resp = String::new();
+    let _ = blocked.read_to_string(&mut blocked_resp).await;
+    assert!(
+        blocked_resp
+            .to_ascii_lowercase()
+            .starts_with("http/1.1 503 service unavailable")
+    );
+
+    // 3. Healthy canary recovers host and live traffic resumes with 200 OK.
+    let r2 = run_canary_probe_once(&cfg, &schedule).await;
+    assert_eq!(r2.verdict, CanaryProbeVerdict::Healthy);
+    assert!(!cfg.health.is_quarantined("together"));
+
+    let req_body = r#"{"model":"deepseek-ai/DeepSeek-V3","max_tokens":16,"messages":[{"role":"user","content":"hi"}]}"#;
+    let mut ok_sock = tokio::net::TcpStream::connect(gw_addr)
+        .await
+        .unwrap_or_else(|e| panic!("connect ok: {e}"));
+    ok_sock
+        .write_all(
+            format!(
+                "POST /v1/chat/completions HTTP/1.1\r\nHost: {gw_addr}\r\nAuthorization: Bearer srx_gw_canary_secret_1\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{req_body}",
+                req_body.len()
+            )
+            .as_bytes(),
+        )
+        .await
+        .unwrap_or_else(|e| panic!("write ok: {e}"));
+    let mut ok_resp = String::new();
+    let _ = ok_sock.read_to_string(&mut ok_resp).await;
+    assert!(ok_resp.to_ascii_lowercase().starts_with("http/1.1 200 ok"));
 }

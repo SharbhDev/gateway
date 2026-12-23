@@ -3,8 +3,9 @@
 
 //! CLI entrypoint for `srx-gateway` (`SharbhDev/gateway`).
 
-use gateway::config::{load_gateway_config, verifying_key_hex};
-use gateway::server::serve_tcp;
+use gateway::canary::CanaryProbeVerdict;
+use gateway::config::{load_gateway_config, load_gateway_runtime, verifying_key_hex};
+use gateway::server::{run_canary_probe_once, serve_tcp, spawn_canary_scheduler};
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::Arc;
@@ -15,6 +16,7 @@ fn print_help() {
     println!("  srx-gateway serve --config <path>");
     println!("  srx-gateway check --config <path>");
     println!("  srx-gateway pubkey --config <path>");
+    println!("  srx-gateway canary-once --config <path>");
 }
 
 fn parse_config_arg(args: &mut impl Iterator<Item = String>) -> Result<PathBuf, String> {
@@ -53,8 +55,8 @@ async fn main() -> ExitCode {
                     return ExitCode::FAILURE;
                 }
             };
-            let (listen, cfg) = match load_gateway_config(&path) {
-                Ok(pair) => pair,
+            let (listen, cfg, canary) = match load_gateway_runtime(&path) {
+                Ok(triple) => triple,
                 Err(e) => {
                     eprintln!("error: {e}");
                     return ExitCode::FAILURE;
@@ -62,8 +64,14 @@ async fn main() -> ExitCode {
             };
             let key_id = cfg.signing_key_id.clone();
             let pubkey = verifying_key_hex(&cfg);
+            let cfg_arc = Arc::new(cfg);
+            if let Some(sched) = canary
+                && sched.enabled
+            {
+                let _handle = spawn_canary_scheduler(Arc::clone(&cfg_arc), sched);
+            }
             println!("srx-gateway listening on {listen} key_id={key_id} pubkey={pubkey}");
-            if let Err(err) = serve_tcp(listen, Arc::new(cfg)).await {
+            if let Err(err) = serve_tcp(listen, cfg_arc).await {
                 eprintln!("error: {err}");
                 return ExitCode::FAILURE;
             }
@@ -108,6 +116,39 @@ async fn main() -> ExitCode {
             };
             println!("{} {}", cfg.signing_key_id, verifying_key_hex(&cfg));
             ExitCode::SUCCESS
+        }
+        "canary-once" => {
+            let path = match parse_config_arg(&mut args) {
+                Ok(p) => p,
+                Err(e) => {
+                    eprintln!("error: {e}");
+                    return ExitCode::FAILURE;
+                }
+            };
+            let (_, cfg, canary) = match load_gateway_runtime(&path) {
+                Ok(triple) => triple,
+                Err(e) => {
+                    eprintln!("error: {e}");
+                    return ExitCode::FAILURE;
+                }
+            };
+            let Some(sched) = canary else {
+                eprintln!("error: config does not define a 'canary' block");
+                return ExitCode::FAILURE;
+            };
+            let record = run_canary_probe_once(&cfg, &sched).await;
+            match serde_json::to_string_pretty(&record) {
+                Ok(s) => println!("{s}"),
+                Err(e) => {
+                    eprintln!("error: serialize canary record: {e}");
+                    return ExitCode::FAILURE;
+                }
+            }
+            if record.verdict == CanaryProbeVerdict::Healthy {
+                ExitCode::SUCCESS
+            } else {
+                ExitCode::FAILURE
+            }
         }
         other => {
             eprintln!("error: unknown command '{other}'");
