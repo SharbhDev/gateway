@@ -13,6 +13,7 @@ fn print_help() {
     println!("srx-gateway {}", env!("CARGO_PKG_VERSION"));
     println!("Usage:");
     println!("  srx-gateway serve --config <path>");
+    println!("  srx-gateway check --config <path>");
     println!("  srx-gateway pubkey --config <path>");
 }
 
@@ -66,6 +67,28 @@ async fn main() -> ExitCode {
                 eprintln!("error: {err}");
                 return ExitCode::FAILURE;
             }
+            ExitCode::SUCCESS
+        }
+        "check" => {
+            let path = match parse_config_arg(&mut args) {
+                Ok(p) => p,
+                Err(e) => {
+                    eprintln!("error: {e}");
+                    return ExitCode::FAILURE;
+                }
+            };
+            let (listen, cfg) = match load_gateway_config(&path) {
+                Ok(pair) => pair,
+                Err(e) => {
+                    eprintln!("error: {e}");
+                    return ExitCode::FAILURE;
+                }
+            };
+            println!(
+                "gateway config ok: listen={listen} key_id={} pubkey={}",
+                cfg.signing_key_id,
+                verifying_key_hex(&cfg)
+            );
             ExitCode::SUCCESS
         }
         "pubkey" => {

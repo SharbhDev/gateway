@@ -10,7 +10,10 @@ use gateway::billing::{
 use gateway::canary::{
     CanaryProbeSpec, CanaryProbeVerdict, HostHealthRegistry, evaluate_canary_response,
 };
-use gateway::config::{GatewayConfigError, load_gateway_config_with_env, verifying_key_hex};
+use gateway::config::{
+    GatewayConfigError, GatewayFileConfig, TenantFileEntry, load_gateway_config_with_env,
+    verifying_key_hex,
+};
 use gateway::privacy::{RiskTier, TenantRegistry, UpstreamKeyShards, derive_prompt_cache_key};
 use gateway::server::{GatewayConfig, serve_on_listener};
 use sha2::{Digest, Sha256};
@@ -315,40 +318,44 @@ async fn self_host_config_loader_enforces_secrets_permissions_and_serves_live() 
         .map(|b| format!("{b:02x}"))
         .collect();
     let cfg_path = dir.join("gateway.json");
-    let cfg_json = format!(
-        r#"{{
-  "listen": "127.0.0.1:0",
-  "upstream_base_url": "http://127.0.0.1:1",
-  "upstream_provider": "together",
-  "signing_key_id": "gw-cfg-1",
-  "signing_key_path": "{}",
-  "hmac_secret_env": "TEST_HMAC",
-  "in_price_per_mtok_micros": 100000,
-  "out_price_per_mtok_micros": 200000,
-  "upstream_shards": {{
-    "vetted": "TEST_UP_VETTED",
-    "standard": "TEST_UP_STANDARD"
-  }},
-  "tenants": [
-    {{
-      "tenant_id": "t-metered",
-      "key_sha256": "{metered_sha}",
-      "mode": "metered",
-      "risk_tier": "vetted",
-      "zdr_contract_id": "dpa-1",
-      "initial_credit_micros": 500000
-    }},
-    {{
-      "tenant_id": "t-pack",
-      "token_env": "TEST_PACK_TOKEN",
-      "mode": "pack",
-      "risk_tier": "standard",
-      "zdr_contract_id": "dpa-2"
-    }}
-  ]
-}}"#,
-        key_path.display()
-    );
+    let mut upstream_shards = BTreeMap::new();
+    upstream_shards.insert(RiskTier::Vetted, "TEST_UP_VETTED".to_owned());
+    upstream_shards.insert(RiskTier::Standard, "TEST_UP_STANDARD".to_owned());
+    let file_cfg = GatewayFileConfig {
+        listen: "127.0.0.1:0".to_owned(),
+        upstream_base_url: "http://127.0.0.1:1".to_owned(),
+        upstream_provider: "together".to_owned(),
+        signing_key_id: "gw-cfg-1".to_owned(),
+        signing_key_path: Some(key_path.display().to_string()),
+        signing_key_hex_env: None,
+        hmac_secret_env: "TEST_HMAC".to_owned(),
+        in_price_per_mtok_micros: 100_000,
+        out_price_per_mtok_micros: 200_000,
+        pack_caps: PackCaps::default(),
+        tenants: vec![
+            TenantFileEntry {
+                tenant_id: "t-metered".to_owned(),
+                key_sha256: Some(metered_sha),
+                token_env: None,
+                mode: GatewayMode::Metered,
+                risk_tier: RiskTier::Vetted,
+                zdr_contract_id: "dpa-1".to_owned(),
+                initial_credit_micros: 500_000,
+            },
+            TenantFileEntry {
+                tenant_id: "t-pack".to_owned(),
+                key_sha256: None,
+                token_env: Some("TEST_PACK_TOKEN".to_owned()),
+                mode: GatewayMode::Pack,
+                risk_tier: RiskTier::Standard,
+                zdr_contract_id: "dpa-2".to_owned(),
+                initial_credit_micros: 0,
+            },
+        ],
+        upstream_shards,
+    };
+    let cfg_json =
+        serde_json::to_string_pretty(&file_cfg).unwrap_or_else(|e| panic!("serialize cfg: {e}"));
     std::fs::write(&cfg_path, &cfg_json).unwrap_or_else(|e| panic!("write cfg: {e}"));
 
     let env_ok = |k: &str| match k {
@@ -390,14 +397,17 @@ async fn self_host_config_loader_enforces_secrets_permissions_and_serves_live() 
 
     // Duplicate tenant_id must fail closed.
     let dup_path = dir.join("dup.json");
-    let dup_json = cfg_json.replace("\"t-pack\"", "\"t-metered\"");
+    let mut dup_cfg = file_cfg.clone();
+    dup_cfg.tenants[1].tenant_id = "t-metered".to_owned();
+    let dup_json =
+        serde_json::to_string_pretty(&dup_cfg).unwrap_or_else(|e| panic!("serialize dup: {e}"));
     std::fs::write(&dup_path, dup_json).unwrap_or_else(|e| panic!("write dup: {e}"));
     assert!(matches!(
         load_gateway_config_with_env(&dup_path, env_ok),
         Err(GatewayConfigError::DuplicateTenant { .. })
     ));
 
-    // Valid config loads and serves an authenticated request against a mock upstream.
+    // Valid config loads and serves /healthz, rejects Cookie, and proxies authenticated request.
     let up_listener = tokio::net::TcpListener::bind("127.0.0.1:0")
         .await
         .unwrap_or_else(|e| panic!("bind up: {e}"));
@@ -417,7 +427,10 @@ async fn self_host_config_loader_enforces_secrets_permissions_and_serves_live() 
         }
     });
 
-    let live_json = cfg_json.replace("http://127.0.0.1:1", &format!("http://{up_addr}"));
+    let mut live_cfg = file_cfg;
+    live_cfg.upstream_base_url = format!("http://{up_addr}");
+    let live_json =
+        serde_json::to_string_pretty(&live_cfg).unwrap_or_else(|e| panic!("serialize live: {e}"));
     std::fs::write(&cfg_path, live_json).unwrap_or_else(|e| panic!("write live cfg: {e}"));
     let (_listen, cfg) =
         load_gateway_config_with_env(&cfg_path, env_ok).unwrap_or_else(|e| panic!("load ok: {e}"));
@@ -440,6 +453,41 @@ async fn self_host_config_loader_enforces_secrets_permissions_and_serves_live() 
         let _ = serve_on_listener(gw_listener, Arc::new(cfg)).await;
     });
 
+    // /healthz returns 200 OK JSON.
+    let mut hc = tokio::net::TcpStream::connect(gw_addr)
+        .await
+        .unwrap_or_else(|e| panic!("connect hc: {e}"));
+    hc.write_all(
+        format!("GET /healthz HTTP/1.1\r\nHost: {gw_addr}\r\nConnection: close\r\n\r\n").as_bytes(),
+    )
+    .await
+    .unwrap_or_else(|e| panic!("write hc: {e}"));
+    let mut hc_resp = String::new();
+    let _ = hc.read_to_string(&mut hc_resp).await;
+    assert!(hc_resp.to_ascii_lowercase().starts_with("http/1.1 200 ok"));
+    assert!(hc_resp.contains(r#"{"status":"ok"}"#));
+
+    // Requests with Cookie headers are rejected with 400 Bad Request.
+    let mut cc = tokio::net::TcpStream::connect(gw_addr)
+        .await
+        .unwrap_or_else(|e| panic!("connect cc: {e}"));
+    cc.write_all(
+        format!(
+            "POST /v1/chat/completions HTTP/1.1\r\nHost: {gw_addr}\r\nCookie: session=abc\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+        )
+        .as_bytes(),
+    )
+    .await
+    .unwrap_or_else(|e| panic!("write cc: {e}"));
+    let mut cc_resp = String::new();
+    let _ = cc.read_to_string(&mut cc_resp).await;
+    assert!(
+        cc_resp
+            .to_ascii_lowercase()
+            .starts_with("http/1.1 400 bad request")
+    );
+
+    // Authenticated completion succeeds.
     let mut client = tokio::net::TcpStream::connect(gw_addr)
         .await
         .unwrap_or_else(|e| panic!("connect gw: {e}"));
@@ -455,6 +503,94 @@ async fn self_host_config_loader_enforces_secrets_permissions_and_serves_live() 
     let mut raw_resp = String::new();
     let _ = client.read_to_string(&mut raw_resp).await;
     assert!(raw_resp.to_ascii_lowercase().starts_with("http/1.1 200 ok"));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn cli_check_and_pubkey_subcommands_work_with_env() {
+    let dir = std::env::temp_dir().join(format!("srx_gw_cli_test_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap_or_else(|e| panic!("mkdir: {e}"));
+
+    let seed_hex = "22".repeat(32);
+    let key_path = dir.join("signing.key");
+    std::fs::write(&key_path, format!("{seed_hex}\n")).unwrap_or_else(|e| panic!("write key: {e}"));
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&key_path, std::fs::Permissions::from_mode(0o600))
+            .unwrap_or_else(|e| panic!("chmod 600: {e}"));
+    }
+
+    let mut upstream_shards = BTreeMap::new();
+    upstream_shards.insert(RiskTier::Vetted, "SRX_TEST_CLI_UP".to_owned());
+    let file_cfg = GatewayFileConfig {
+        listen: "127.0.0.1:8799".to_owned(),
+        upstream_base_url: "https://router.huggingface.co".to_owned(),
+        upstream_provider: "hf-inference".to_owned(),
+        signing_key_id: "gw-cli-1".to_owned(),
+        signing_key_path: Some(key_path.display().to_string()),
+        signing_key_hex_env: None,
+        hmac_secret_env: "SRX_TEST_CLI_HMAC".to_owned(),
+        in_price_per_mtok_micros: 100_000,
+        out_price_per_mtok_micros: 200_000,
+        pack_caps: PackCaps::default(),
+        tenants: vec![TenantFileEntry {
+            tenant_id: "cli-tenant".to_owned(),
+            key_sha256: None,
+            token_env: Some("SRX_TEST_CLI_TOKEN".to_owned()),
+            mode: GatewayMode::Pack,
+            risk_tier: RiskTier::Vetted,
+            zdr_contract_id: "dpa-cli".to_owned(),
+            initial_credit_micros: 0,
+        }],
+        upstream_shards,
+    };
+    let cfg_path = dir.join("gateway.json");
+    std::fs::write(
+        &cfg_path,
+        serde_json::to_string_pretty(&file_cfg).unwrap_or_default(),
+    )
+    .unwrap_or_else(|e| panic!("write cfg: {e}"));
+
+    let bin = env!("CARGO_BIN_EXE_srx-gateway");
+    let expected_pub = key_hex(&SigningKey::from_bytes(&[0x22u8; 32]));
+
+    let check_out = std::process::Command::new(bin)
+        .args(["check", "--config"])
+        .arg(&cfg_path)
+        .env("SRX_TEST_CLI_HMAC", "cli-hmac-secret-at-least-16-bytes")
+        .env("SRX_TEST_CLI_UP", "upstream-secret-value")
+        .env("SRX_TEST_CLI_TOKEN", "srx_gw_cli_tenant_token")
+        .output()
+        .unwrap_or_else(|e| panic!("run check: {e}"));
+    assert!(
+        check_out.status.success(),
+        "check failed: {}",
+        String::from_utf8_lossy(&check_out.stderr)
+    );
+    let check_stdout = String::from_utf8_lossy(&check_out.stdout);
+    assert!(check_stdout.contains("gateway config ok: listen=127.0.0.1:8799 key_id=gw-cli-1"));
+    assert!(check_stdout.contains(&expected_pub));
+
+    let pub_out = std::process::Command::new(bin)
+        .args(["pubkey", "--config"])
+        .arg(&cfg_path)
+        .env("SRX_TEST_CLI_HMAC", "cli-hmac-secret-at-least-16-bytes")
+        .env("SRX_TEST_CLI_UP", "upstream-secret-value")
+        .env("SRX_TEST_CLI_TOKEN", "srx_gw_cli_tenant_token")
+        .output()
+        .unwrap_or_else(|e| panic!("run pubkey: {e}"));
+    assert!(
+        pub_out.status.success(),
+        "pubkey failed: {}",
+        String::from_utf8_lossy(&pub_out.stderr)
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&pub_out.stdout).trim(),
+        format!("gw-cli-1 {expected_pub}")
+    );
 
     let _ = std::fs::remove_dir_all(&dir);
 }

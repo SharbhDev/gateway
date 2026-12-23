@@ -66,6 +66,12 @@ Resolve the HMAC secret, tenant tokens, and upstream key shards strictly from en
 }
 ```
 
+Validate a config file and all required environment secrets without binding a port:
+
+```text
+srx-gateway check --config ./gateway.json
+```
+
 Print the Ed25519 public key for pinning in Sharbh `UserGlobal` `trusted_gateway_keys`:
 
 ```text
