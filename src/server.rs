@@ -33,6 +33,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use zeroize::Zeroizing;
 
 const MAX_REQUEST_BODY_BYTES: usize = 16 * 1024 * 1024;
+const MAX_SSE_USAGE_LINE_BYTES: usize = 8 * 1024;
 const UPSTREAM_TIMEOUT: Duration = Duration::from_secs(30);
 static REQ_SEQ: AtomicU64 = AtomicU64::new(1);
 
@@ -58,6 +59,9 @@ type RespBody = BoxBody<Bytes, hyper::Error>;
 struct BlindSseStreamBody {
     inner: Pin<Box<Incoming>>,
     bytes_forwarded: u64,
+    line_buf: Vec<u8>,
+    line_overflow: bool,
+    observed_usage: Option<(u64, u64, u64)>,
     settled: bool,
     cfg: Arc<GatewayConfig>,
     mode: GatewayMode,
@@ -69,28 +73,80 @@ struct BlindSseStreamBody {
 }
 
 impl BlindSseStreamBody {
+    fn process_sse_line(&mut self) {
+        if self.line_overflow {
+            return;
+        }
+        let mut line = self.line_buf.as_slice();
+        if let Some(stripped) = line.strip_suffix(b"\r") {
+            line = stripped;
+        }
+        let Some(data) = line.strip_prefix(b"data:") else {
+            return;
+        };
+        let trimmed = data.trim_ascii();
+        if !trimmed.starts_with(b"{") || !trimmed.windows(5).any(|w| w == b"usage") {
+            return;
+        }
+        if let Some(usage) = extract_usage_tokens(trimmed) {
+            self.observed_usage = Some(usage);
+        }
+    }
+
+    fn scan_sse_bytes(&mut self, data: &[u8]) {
+        for &b in data {
+            if b == b'\n' {
+                self.process_sse_line();
+                self.line_buf.clear();
+                self.line_overflow = false;
+            } else if !self.line_overflow {
+                if self.line_buf.len() < MAX_SSE_USAGE_LINE_BYTES {
+                    self.line_buf.push(b);
+                } else {
+                    self.line_buf.clear();
+                    self.line_overflow = true;
+                }
+            }
+        }
+    }
+
     fn settle_once(&mut self) {
         if self.settled {
             return;
         }
         self.settled = true;
-        let out_tokens = if self.bytes_forwarded == 0 {
-            0
-        } else {
-            (self.bytes_forwarded / 4).max(1)
-        };
-        let raw_cost = estimate_worst_case_micros(
-            self.prefill_est,
+        if !self.line_buf.is_empty() {
+            self.process_sse_line();
+        }
+        self.line_buf.clear();
+        let (in_tok, out_tok, cached_tok) = self.observed_usage.unwrap_or_else(|| {
+            let est_out = if self.bytes_forwarded == 0 {
+                0
+            } else {
+                (self.bytes_forwarded / 4).max(1)
+            };
+            (self.prefill_est, est_out, 0)
+        });
+        let uncached_in_tok = in_tok.saturating_sub(cached_tok);
+        let cached_in_cost =
+            estimate_worst_case_micros(cached_tok, self.cfg.in_price_per_mtok_micros, 0, 0);
+        let uncached_and_out_cost = estimate_worst_case_micros(
+            uncached_in_tok,
             self.cfg.in_price_per_mtok_micros,
-            out_tokens,
+            out_tok,
             self.cfg.out_price_per_mtok_micros,
         );
         match self.mode {
             GatewayMode::Metered => {
-                let _ = self.cfg.metered.settle(&self.idem_key, raw_cost);
+                let metered_cost = uncached_and_out_cost.saturating_add(weighted_pack_micros(
+                    cached_in_cost,
+                    PackWorkClass::CacheHit,
+                ));
+                let _ = self.cfg.metered.settle(&self.idem_key, metered_cost);
             }
             GatewayMode::Pack => {
-                let weighted = weighted_pack_micros(raw_cost, self.work_class);
+                let weighted = weighted_pack_micros(cached_in_cost, PackWorkClass::CacheHit)
+                    .saturating_add(weighted_pack_micros(uncached_and_out_cost, self.work_class));
                 let _ = self
                     .cfg
                     .pack
@@ -113,6 +169,7 @@ impl Body for BlindSseStreamBody {
             Poll::Ready(Some(Ok(frame))) => {
                 if let Some(data) = frame.data_ref() {
                     this.bytes_forwarded = this.bytes_forwarded.saturating_add(data.len() as u64);
+                    this.scan_sse_bytes(data);
                 }
                 Poll::Ready(Some(Ok(frame)))
             }
@@ -174,7 +231,10 @@ fn method_not_allowed(allow: &'static str) -> Response<RespBody> {
 /// Extracts `(prompt_tokens, completion_tokens, cached_tokens)` from OpenAI JSON `usage` only.
 fn extract_usage_tokens(resp_bytes: &[u8]) -> Option<(u64, u64, u64)> {
     let val: serde_json::Value = serde_json::from_slice(resp_bytes).ok()?;
-    let usage = val.get("usage")?.as_object()?;
+    let usage = val
+        .get("usage")
+        .or_else(|| val.get("response").and_then(|r| r.get("usage")))?
+        .as_object()?;
     let prompt_tokens = usage
         .get("prompt_tokens")
         .or_else(|| usage.get("input_tokens"))
@@ -618,6 +678,9 @@ async fn handle_request(
         let stream_body = BlindSseStreamBody {
             inner: Box::pin(up_resp.into_body()),
             bytes_forwarded: 0,
+            line_buf: Vec::new(),
+            line_overflow: false,
+            observed_usage: None,
             settled: false,
             cfg: Arc::clone(&cfg),
             mode: tenant.mode,

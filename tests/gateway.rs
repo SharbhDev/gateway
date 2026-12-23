@@ -1297,3 +1297,153 @@ async fn blind_sse_streams_incrementally_holds_pack_slot_and_bills_on_disconnect
     assert!(serve_res.is_ok());
     let _ = up_srv.await;
 }
+
+#[tokio::test]
+async fn blind_sse_settles_exact_usage_and_cached_tokens_for_chat_and_responses() {
+    use gateway::billing::PackCaps;
+    use gateway::server::serve_on_listener_with_shutdown;
+
+    let up_listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .unwrap_or_else(|e| panic!("bind mock usage sse: {e}"));
+    let up_addr = up_listener
+        .local_addr()
+        .unwrap_or_else(|e| panic!("addr: {e}"));
+    let up_srv = tokio::spawn(async move {
+        for _ in 0..2 {
+            let Ok((mut tcp, _)) = up_listener.accept().await else {
+                break;
+            };
+            let mut buf = vec![0u8; 4096];
+            let n = tcp.read(&mut buf).await.unwrap_or(0);
+            let req = String::from_utf8_lossy(&buf[..n]);
+            let sse_body = if req.starts_with("POST /v1/responses ") {
+                "data: {\"type\":\"response.completed\",\"response\":{\"usage\":{\"input_tokens\":2000,\"output_tokens\":500,\"input_tokens_details\":{\"cached_tokens\":1000}}}}\n\n"
+            } else {
+                "data: {\"choices\":[{\"delta\":{\"content\":\"hi\"}}]}\n\ndata: {\"usage\":{\"prompt_tokens\":2000,\"completion_tokens\":500,\"prompt_tokens_details\":{\"cached_tokens\":1000}}}\n\ndata: [DONE]\n\n"
+            };
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{sse_body}",
+                sse_body.len()
+            );
+            let _ = tcp.write_all(resp.as_bytes()).await;
+        }
+    });
+
+    let sk = SigningKey::from_bytes(&[0x88u8; 32]);
+    let mut tenants = TenantRegistry::new();
+    tenants.register_key(
+        "t-chat-u",
+        "srx_gw_chat_usage",
+        GatewayMode::Metered,
+        RiskTier::Vetted,
+        "dpa-u",
+    );
+    tenants.register_key(
+        "t-pack-u",
+        "srx_gw_pack_usage",
+        GatewayMode::Pack,
+        RiskTier::Vetted,
+        "dpa-u",
+    );
+    let mut key_shards = UpstreamKeyShards::new();
+    key_shards.insert(RiskTier::Vetted, "up-u".to_owned());
+
+    let metered = MeteredLedger::new();
+    metered
+        .credit("t-chat-u", 50_000)
+        .unwrap_or_else(|e| panic!("credit: {e}"));
+    let metered_check = metered.clone();
+    let pack = PackLedger::new(PackCaps {
+        burst_micros: 100_000,
+        rolling_5h_micros: 100_000,
+        rolling_30d_micros: 100_000,
+        max_concurrent_streams: 2,
+    });
+    let pack_check = pack.clone();
+
+    let cfg = Arc::new(GatewayConfig {
+        upstream_base_url: format!("http://{up_addr}"),
+        upstream_provider: "mock-u".to_owned(),
+        signing_key_id: "gw-u".to_owned(),
+        signing_key: sk,
+        hmac_secret: Zeroizing::new(b"0123456789abcdef-u-hmac".to_vec()),
+        tenants,
+        key_shards,
+        metered,
+        pack,
+        health: HostHealthRegistry::new(),
+        in_price_per_mtok_micros: 1_000_000,
+        out_price_per_mtok_micros: 2_000_000,
+    });
+
+    let gw_listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .unwrap_or_else(|e| panic!("bind gw: {e}"));
+    let gw_addr = gw_listener
+        .local_addr()
+        .unwrap_or_else(|e| panic!("gw addr: {e}"));
+    let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+    let gw_task = tokio::spawn(serve_on_listener_with_shutdown(
+        gw_listener,
+        cfg,
+        async move {
+            let _ = rx.await;
+        },
+    ));
+
+    // 1. Chat Completions SSE settles metered cost = 1000 + 100 + 1000 = 2100 (avail = 47900).
+    let chat_body = r#"{"model":"m","max_tokens":4000,"stream":true,"messages":[{"role":"user","content":"hi"}]}"#;
+    let chat_req = format!(
+        "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer srx_gw_chat_usage\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{chat_body}",
+        chat_body.len()
+    );
+    let chat_resp = raw_http_request(gw_addr, &chat_req).await;
+    assert!(chat_resp.starts_with("HTTP/1.1 200 "));
+    assert!(chat_resp.contains("[DONE]"));
+    let mut avail = 50_000;
+    for _ in 0..50 {
+        avail = metered_check
+            .available_micros("t-chat-u")
+            .unwrap_or_else(|e| panic!("avail: {e}"));
+        if avail == 47_900 {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    assert_eq!(
+        avail, 47_900,
+        "expected exact metered charge of 2100 micros"
+    );
+
+    // 2. Responses API SSE with off_peak_batch settles pack cost = 100 + 700 = 800 (rem = 99200).
+    let resp_body = r#"{"model":"m","max_output_tokens":4000,"stream":true,"input":"hi"}"#;
+    let resp_req = format!(
+        "POST /v1/responses HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer srx_gw_pack_usage\r\nx-srx-work-class: off_peak_batch\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{resp_body}",
+        resp_body.len()
+    );
+    let resp_out = raw_http_request(gw_addr, &resp_req).await;
+    assert!(resp_out.starts_with("HTTP/1.1 200 "));
+    assert!(resp_out.contains("response.completed"));
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs() as i64;
+    let mut rem = 100_000;
+    for _ in 0..50 {
+        rem = pack_check
+            .record_usage("t-pack-u", 0, now)
+            .unwrap_or_else(|e| panic!("pack status: {e}"))
+            .remaining_micros;
+        if rem == 99_200 {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    assert_eq!(rem, 99_200, "expected exact pack charge of 800 micros");
+
+    let _ = tx.send(());
+    let serve_res = gw_task.await.unwrap_or_else(|e| panic!("join gw: {e}"));
+    assert!(serve_res.is_ok());
+    let _ = up_srv.await;
+}
