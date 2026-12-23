@@ -4,7 +4,7 @@ use crate::billing::{GatewayMode, MeteredLedger, PackCaps, PackLedger, load_bill
 use crate::canary::{CanaryScheduleConfig, HostHealthRegistry};
 use crate::metrics::GatewayMetrics;
 use crate::privacy::{RiskTier, TenantRegistry, UpstreamKeyShards};
-use crate::server::GatewayConfig;
+use crate::server::{GatewayConfig, UpstreamTarget};
 use ed25519_dalek::SigningKey;
 use rustls::pki_types::pem::PemObject;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer};
@@ -65,6 +65,8 @@ pub struct GatewayFileConfig {
     pub listen: String,
     pub upstream_base_url: String,
     pub upstream_provider: String,
+    #[serde(default)]
+    pub fallback_upstreams: Vec<UpstreamTarget>,
     pub signing_key_id: String,
     #[serde(default)]
     pub signing_key_path: Option<String>,
@@ -496,9 +498,39 @@ where
         }
     }
 
+    let mut seen_providers = BTreeSet::new();
+    seen_providers.insert(file_cfg.upstream_provider.clone());
+    for target in &file_cfg.fallback_upstreams {
+        let prov = target.provider.trim();
+        let url = target.base_url.trim();
+        if prov.is_empty() || url.is_empty() {
+            return Err(GatewayConfigError::InvalidConfig {
+                detail: "fallback_upstreams entries require non-empty provider and base_url"
+                    .to_owned(),
+            });
+        }
+        if !seen_providers.insert(prov.to_owned()) {
+            return Err(GatewayConfigError::InvalidConfig {
+                detail: format!("duplicate upstream provider '{prov}' in fallback_upstreams"),
+            });
+        }
+        let is_https = url.starts_with("https://");
+        let is_loopback_http = url.starts_with("http://127.0.0.1")
+            || url.starts_with("http://localhost")
+            || url.starts_with("http://[::1]");
+        if !is_https && !is_loopback_http {
+            return Err(GatewayConfigError::InvalidConfig {
+                detail: format!(
+                    "fallback upstream '{prov}' base_url must use https:// or loopback http://"
+                ),
+            });
+        }
+    }
+
     let cfg = GatewayConfig {
         upstream_base_url: file_cfg.upstream_base_url,
         upstream_provider: file_cfg.upstream_provider,
+        fallback_upstreams: file_cfg.fallback_upstreams,
         signing_key_id: file_cfg.signing_key_id,
         signing_key,
         hmac_secret,

@@ -14,6 +14,7 @@ pub struct GatewayMetrics {
     pub requests_unauthorized_total: AtomicU64,
     pub requests_rate_limited_total: AtomicU64,
     pub requests_upstream_errors_total: AtomicU64,
+    pub upstream_failovers_total: AtomicU64,
     pub metered_billed_micros_total: AtomicU64,
     pub pack_weighted_micros_total: AtomicU64,
     pub sse_disconnect_settlements_total: AtomicU64,
@@ -105,6 +106,12 @@ impl GatewayMetrics {
             "srx_gateway_requests_upstream_errors_total",
             "Total upstream or quarantine errors returning HTTP 502 or 503.",
             self.requests_upstream_errors_total.load(Ordering::Relaxed),
+        );
+        write_counter(
+            &mut out,
+            "srx_gateway_upstream_failovers_total",
+            "Total requests routed to a healthy fallback upstream after primary quarantine.",
+            self.upstream_failovers_total.load(Ordering::Relaxed),
         );
         write_counter(
             &mut out,

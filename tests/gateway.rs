@@ -215,6 +215,7 @@ async fn live_gateway_injects_sharded_key_cache_key_and_emits_signed_headers() {
         metrics: Arc::new(GatewayMetrics::default()),
         billing_state_path: None,
         tls_server_config: None,
+        fallback_upstreams: Vec::new(),
         in_price_per_mtok_micros: 300_000,
         out_price_per_mtok_micros: 1_200_000,
     });
@@ -331,6 +332,7 @@ async fn self_host_config_loader_enforces_secrets_permissions_and_serves_live() 
     let file_cfg = GatewayFileConfig {
         listen: "127.0.0.1:0".to_owned(),
         upstream_base_url: "http://127.0.0.1:1".to_owned(),
+        fallback_upstreams: Vec::new(),
         upstream_provider: "together".to_owned(),
         signing_key_id: "gw-cfg-1".to_owned(),
         signing_key_path: Some(key_path.display().to_string()),
@@ -540,6 +542,7 @@ fn cli_check_and_pubkey_subcommands_work_with_env() {
     let file_cfg = GatewayFileConfig {
         listen: "127.0.0.1:8799".to_owned(),
         upstream_base_url: "https://router.huggingface.co".to_owned(),
+        fallback_upstreams: Vec::new(),
         upstream_provider: "hf-inference".to_owned(),
         signing_key_id: "gw-cli-1".to_owned(),
         signing_key_path: Some(key_path.display().to_string()),
@@ -667,6 +670,7 @@ async fn live_canary_probe_quarantines_and_recovers_gateway_route() {
         metrics: Arc::new(GatewayMetrics::default()),
         billing_state_path: None,
         tls_server_config: None,
+        fallback_upstreams: Vec::new(),
         in_price_per_mtok_micros: 100_000,
         out_price_per_mtok_micros: 200_000,
     });
@@ -813,6 +817,7 @@ fn cli_keygen_writes_0600_seed_refuses_overwrite_and_loads_in_check() {
     let file_cfg = GatewayFileConfig {
         listen: "127.0.0.1:8798".to_owned(),
         upstream_base_url: "https://router.huggingface.co".to_owned(),
+        fallback_upstreams: Vec::new(),
         upstream_provider: "hf-inference".to_owned(),
         signing_key_id: "gw-kg-1".to_owned(),
         signing_key_path: Some(key_path.display().to_string()),
@@ -947,6 +952,7 @@ async fn server_readyz_models_methods_usage_cache_billing_and_graceful_shutdown(
         metrics: Arc::new(GatewayMetrics::default()),
         billing_state_path: None,
         tls_server_config: None,
+        fallback_upstreams: Vec::new(),
         in_price_per_mtok_micros: 1_000_000,
         out_price_per_mtok_micros: 2_000_000,
     });
@@ -1199,6 +1205,7 @@ async fn blind_sse_streams_incrementally_holds_pack_slot_and_bills_on_disconnect
         metrics: Arc::new(GatewayMetrics::default()),
         billing_state_path: None,
         tls_server_config: None,
+        fallback_upstreams: Vec::new(),
         in_price_per_mtok_micros: 1_000_000,
         out_price_per_mtok_micros: 2_000_000,
     });
@@ -1400,6 +1407,7 @@ async fn blind_sse_settles_exact_usage_and_cached_tokens_for_chat_and_responses(
         metrics: Arc::new(GatewayMetrics::default()),
         billing_state_path: None,
         tls_server_config: None,
+        fallback_upstreams: Vec::new(),
         in_price_per_mtok_micros: 1_000_000,
         out_price_per_mtok_micros: 2_000_000,
     });
@@ -1532,6 +1540,7 @@ async fn prometheus_metrics_endpoint_reports_counters_gauges_and_enforces_get() 
         metrics: Arc::new(GatewayMetrics::default()),
         billing_state_path: None,
         tls_server_config: None,
+        fallback_upstreams: Vec::new(),
         in_price_per_mtok_micros: 1_000_000,
         out_price_per_mtok_micros: 2_000_000,
     });
@@ -1658,6 +1667,7 @@ async fn billing_ledger_snapshot_persists_across_config_reload_without_double_cr
         listen: "127.0.0.1:0".to_owned(),
         upstream_base_url: format!("http://{up_addr}"),
         upstream_provider: "together".to_owned(),
+        fallback_upstreams: Vec::new(),
         signing_key_id: "gw-persist".to_owned(),
         signing_key_path: Some(key_path.display().to_string()),
         signing_key_hex_env: None,
@@ -1835,6 +1845,7 @@ async fn tls_termination_serves_https_endpoints_and_enforces_0600_key_guards() {
     let base_cfg = GatewayFileConfig {
         listen: "127.0.0.1:0".to_owned(),
         upstream_base_url: "http://127.0.0.1:1".to_owned(),
+        fallback_upstreams: Vec::new(),
         upstream_provider: "together".to_owned(),
         signing_key_id: "gw-tls".to_owned(),
         signing_key_path: Some(sign_key_path.display().to_string()),
@@ -2055,4 +2066,199 @@ fn cli_tenant_keygen_writes_0600_token_hides_secret_and_authenticates() {
     assert_ne!(rotated, token);
 
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn gateway_fails_over_to_healthy_secondary_when_primary_is_quarantined_and_attests_provider()
+{
+    use gateway::billing::PackCaps;
+    use gateway::server::{UpstreamTarget, serve_on_listener_with_shutdown};
+
+    let spawn_mock = |label: &'static str| async move {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .unwrap_or_else(|e| panic!("bind {label}: {e}"));
+        let addr = listener
+            .local_addr()
+            .unwrap_or_else(|e| panic!("addr {label}: {e}"));
+        let handle = tokio::spawn(async move {
+            while let Ok((mut tcp, _)) = listener.accept().await {
+                let mut buf = vec![0u8; 4096];
+                let _ = tcp.read(&mut buf).await;
+                let body = format!(
+                    r#"{{"id":"{label}","choices":[{{"message":{{"content":"{label}-ok"}}}}],"usage":{{"prompt_tokens":100,"completion_tokens":50}}}}"#
+                );
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = tcp.write_all(resp.as_bytes()).await;
+            }
+        });
+        (addr, handle)
+    };
+
+    let (primary_addr, primary_task) = spawn_mock("primary").await;
+    let (secondary_addr, secondary_task) = spawn_mock("secondary").await;
+
+    let sk = SigningKey::from_bytes(&[0x33u8; 32]);
+    let mut keys = BTreeMap::new();
+    keys.insert("gw-fo".to_owned(), key_hex(&sk));
+    let mut tenants = TenantRegistry::new();
+    tenants.register_key(
+        "t-fo",
+        "srx_gw_failover_token",
+        GatewayMode::Metered,
+        RiskTier::Vetted,
+        "dpa-fo",
+    );
+    let mut shards = UpstreamKeyShards::new();
+    shards.insert(RiskTier::Vetted, "upstream-fo-key".to_owned());
+    let metered = MeteredLedger::new();
+    metered
+        .credit("t-fo", 1_000_000)
+        .unwrap_or_else(|e| panic!("credit: {e}"));
+
+    let cfg = Arc::new(GatewayConfig {
+        upstream_base_url: format!("http://{primary_addr}"),
+        upstream_provider: "primary".to_owned(),
+        fallback_upstreams: vec![UpstreamTarget {
+            provider: "secondary".to_owned(),
+            base_url: format!("http://{secondary_addr}"),
+        }],
+        signing_key_id: "gw-fo".to_owned(),
+        signing_key: sk,
+        hmac_secret: Zeroizing::new(b"0123456789abcdef-failover".to_vec()),
+        tenants,
+        key_shards: shards,
+        metered,
+        pack: PackLedger::new(PackCaps::default()),
+        health: HostHealthRegistry::new(),
+        metrics: Arc::new(GatewayMetrics::default()),
+        billing_state_path: None,
+        tls_server_config: None,
+        in_price_per_mtok_micros: 300_000,
+        out_price_per_mtok_micros: 1_200_000,
+    });
+    let health = cfg.health.clone();
+
+    let gw_listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .unwrap_or_else(|e| panic!("bind gw: {e}"));
+    let gw_addr = gw_listener
+        .local_addr()
+        .unwrap_or_else(|e| panic!("gw addr: {e}"));
+    let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+    let gw_task = tokio::spawn(serve_on_listener_with_shutdown(gw_listener, cfg, async {
+        let _ = rx.await;
+    }));
+
+    let send_raw = |req: String| async move {
+        let mut s = tokio::net::TcpStream::connect(gw_addr)
+            .await
+            .unwrap_or_else(|e| panic!("connect gw: {e}"));
+        s.write_all(req.as_bytes())
+            .await
+            .unwrap_or_else(|e| panic!("write gw: {e}"));
+        let mut resp = String::new();
+        let _ = s.read_to_string(&mut resp).await;
+        resp
+    };
+
+    let post_chat = |req_id: &str| {
+        let body = r#"{"model":"m","messages":[{"role":"user","content":"hi"}]}"#;
+        format!(
+            "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer srx_gw_failover_token\r\nContent-Type: application/json\r\nX-Request-Id: {req_id}\r\nIdempotency-Key: {req_id}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        )
+    };
+    let get_path =
+        |p: &str| format!("GET {p} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+
+    let header_val = |resp: &str, name: &str| -> String {
+        resp.lines()
+            .find_map(|line| {
+                let (k, v) = line.split_once(':')?;
+                if k.eq_ignore_ascii_case(name) {
+                    Some(v.trim().to_owned())
+                } else {
+                    None
+                }
+            })
+            .unwrap_or_default()
+    };
+
+    // 1. Primary healthy -> primary-ok, sticky-hit true, attestation matches primary.
+    let r1 = send_raw(post_chat("req-fo-1")).await;
+    assert!(r1.starts_with("HTTP/1.1 200 "), "{r1}");
+    assert!(r1.contains("primary-ok"), "{r1}");
+    assert_eq!(header_val(&r1, "x-srx-upstream-provider"), "primary");
+    assert_eq!(header_val(&r1, "x-srx-sticky-hit"), "true");
+    let revoked = BTreeSet::new();
+    let att1 = verify_route_attestation_header(
+        &header_val(&r1, "x-srx-route-attestation"),
+        &keys,
+        &revoked,
+        Some("req-fo-1"),
+    )
+    .unwrap_or_else(|e| panic!("verify att1: {e}"));
+    assert_eq!(att1.payload.upstream_provider, "primary");
+
+    // 2. Quarantine primary -> /readyz reports degraded secondary, request fails over.
+    health.record_probe(&gateway::canary::CanaryProbeRecord {
+        probe_id: "p1".to_owned(),
+        upstream_provider: "primary".to_owned(),
+        model_id: "m".to_owned(),
+        actual_sha256: "bad".to_owned(),
+        expected_sha256: "good".to_owned(),
+        checked_utc_secs: 1_800_000_000,
+        verdict: gateway::canary::CanaryProbeVerdict::QuantizationDegraded,
+    });
+    let ready_deg = send_raw(get_path("/readyz")).await;
+    assert!(ready_deg.starts_with("HTTP/1.1 200 "), "{ready_deg}");
+    assert!(ready_deg.contains("\"degraded\":true"), "{ready_deg}");
+    assert!(
+        ready_deg.contains("\"upstream_provider\":\"secondary\""),
+        "{ready_deg}"
+    );
+
+    let r2 = send_raw(post_chat("req-fo-2")).await;
+    assert!(r2.starts_with("HTTP/1.1 200 "), "{r2}");
+    assert!(r2.contains("secondary-ok"), "{r2}");
+    assert_eq!(header_val(&r2, "x-srx-upstream-provider"), "secondary");
+    assert_eq!(header_val(&r2, "x-srx-sticky-hit"), "false");
+    let att2 = verify_route_attestation_header(
+        &header_val(&r2, "x-srx-route-attestation"),
+        &keys,
+        &revoked,
+        Some("req-fo-2"),
+    )
+    .unwrap_or_else(|e| panic!("verify att2: {e}"));
+    assert_eq!(att2.payload.upstream_provider, "secondary");
+
+    let metrics = send_raw(get_path("/metrics")).await;
+    assert!(
+        metrics.contains("srx_gateway_upstream_failovers_total 1"),
+        "{metrics}"
+    );
+
+    // 3. Quarantine secondary too -> /readyz and chat return 503.
+    health.record_probe(&gateway::canary::CanaryProbeRecord {
+        probe_id: "p2".to_owned(),
+        upstream_provider: "secondary".to_owned(),
+        model_id: "m".to_owned(),
+        actual_sha256: "bad".to_owned(),
+        expected_sha256: "good".to_owned(),
+        checked_utc_secs: 1_800_000_001,
+        verdict: gateway::canary::CanaryProbeVerdict::QuantizationDegraded,
+    });
+    let ready_down = send_raw(get_path("/readyz")).await;
+    assert!(ready_down.starts_with("HTTP/1.1 503 "), "{ready_down}");
+    let r3 = send_raw(post_chat("req-fo-3")).await;
+    assert!(r3.starts_with("HTTP/1.1 503 "), "{r3}");
+
+    let _ = tx.send(());
+    let _ = gw_task.await;
+    primary_task.abort();
+    secondary_task.abort();
 }

@@ -26,6 +26,7 @@ use hyper::service::service_fn;
 use hyper::{Method, Request, Response, StatusCode};
 use hyper_util::rt::TokioIo;
 use rustls::pki_types::ServerName;
+use serde::{Deserialize, Serialize};
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::pin::Pin;
@@ -41,10 +42,19 @@ const TLS_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 const UPSTREAM_TIMEOUT: Duration = Duration::from_secs(30);
 static REQ_SEQ: AtomicU64 = AtomicU64::new(1);
 
+/// Secondary upstream target used for automatic canary-aware failover.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct UpstreamTarget {
+    pub provider: String,
+    pub base_url: String,
+}
+
 /// Runtime configuration for the stateless blind-streaming gateway server.
 pub struct GatewayConfig {
     pub upstream_base_url: String,
     pub upstream_provider: String,
+    pub fallback_upstreams: Vec<UpstreamTarget>,
     pub signing_key_id: String,
     pub signing_key: SigningKey,
     pub hmac_secret: Zeroizing<Vec<u8>>,
@@ -61,6 +71,20 @@ pub struct GatewayConfig {
 }
 
 impl GatewayConfig {
+    /// Selects the primary upstream if healthy, otherwise the first non-quarantined fallback.
+    /// Returns `(provider, base_url, sticky_hit)`.
+    pub fn select_healthy_upstream(&self) -> Option<(&str, &str, bool)> {
+        if !self.health.is_quarantined(&self.upstream_provider) {
+            return Some((&self.upstream_provider, &self.upstream_base_url, true));
+        }
+        for target in &self.fallback_upstreams {
+            if !self.health.is_quarantined(&target.provider) {
+                return Some((&target.provider, &target.base_url, false));
+            }
+        }
+        None
+    }
+
     /// Atomically persists the billing snapshot when `billing_state_path` is configured.
     pub fn persist_billing_snapshot(&self) {
         let Some(ref path) = self.billing_state_path else {
@@ -381,7 +405,7 @@ async fn handle_request(
         if method != Method::GET {
             return Ok(method_not_allowed("GET"));
         }
-        let quarantined = cfg.health.is_quarantined(&cfg.upstream_provider);
+        let quarantined = cfg.select_healthy_upstream().is_none();
         let payload = format!(r#"{{"status":"ok","quarantined":{quarantined}}}"#);
         let body = Full::new(Bytes::from(payload))
             .map_err(|never| match never {})
@@ -398,9 +422,27 @@ async fn handle_request(
         if method != Method::GET {
             return Ok(method_not_allowed("GET"));
         }
-        let quarantined = cfg.health.is_quarantined(&cfg.upstream_provider);
-        let (status, payload) = if quarantined {
-            (
+        let (status, payload) = match cfg.select_healthy_upstream() {
+            Some((provider, _, true)) => (
+                StatusCode::OK,
+                serde_json::json!({
+                    "ready": true,
+                    "upstream_provider": provider,
+                    "degraded": false,
+                })
+                .to_string(),
+            ),
+            Some((provider, _, false)) => (
+                StatusCode::OK,
+                serde_json::json!({
+                    "ready": true,
+                    "upstream_provider": provider,
+                    "degraded": true,
+                    "primary_quarantined": true,
+                })
+                .to_string(),
+            ),
+            None => (
                 StatusCode::SERVICE_UNAVAILABLE,
                 serde_json::json!({
                     "ready": false,
@@ -408,16 +450,7 @@ async fn handle_request(
                     "upstream_provider": cfg.upstream_provider,
                 })
                 .to_string(),
-            )
-        } else {
-            (
-                StatusCode::OK,
-                serde_json::json!({
-                    "ready": true,
-                    "upstream_provider": cfg.upstream_provider,
-                })
-                .to_string(),
-            )
+            ),
         };
         let body = Full::new(Bytes::from(payload))
             .map_err(|never| match never {})
@@ -464,12 +497,18 @@ async fn handle_request(
                 "cookies rejected on api origin",
             ));
         }
-        if cfg.health.is_quarantined(&cfg.upstream_provider) {
+        let Some((sel_provider, sel_base_url, sticky_hit)) = cfg
+            .select_healthy_upstream()
+            .map(|(p, u, s)| (p.to_owned(), u.to_owned(), s))
+        else {
             cfg.metrics.inc(&cfg.metrics.requests_upstream_errors_total);
             return Ok(json_error(
                 StatusCode::SERVICE_UNAVAILABLE,
                 "upstream provider quarantined by canary probe",
             ));
+        };
+        if !sticky_hit {
+            cfg.metrics.inc(&cfg.metrics.upstream_failovers_total);
         }
         let bearer = req
             .headers()
@@ -499,7 +538,7 @@ async fn handle_request(
             .map(str::to_owned)
             .unwrap_or_else(next_request_id);
         match send_upstream_request(
-            &cfg.upstream_base_url,
+            &sel_base_url,
             "GET",
             "/v1/models",
             &upstream_key,
@@ -513,7 +552,11 @@ async fn handle_request(
                 return Ok(Response::builder()
                     .status(status)
                     .header(CONTENT_TYPE, content_type)
-                    .header("x-srx-upstream-provider", &cfg.upstream_provider)
+                    .header("x-srx-upstream-provider", &sel_provider)
+                    .header(
+                        "x-srx-sticky-hit",
+                        if sticky_hit { "true" } else { "false" },
+                    )
                     .header("x-srx-zdr-assurance", "contractual_dpa_pinned")
                     .body(body)
                     .unwrap_or_else(|_| {
@@ -546,12 +589,18 @@ async fn handle_request(
             "cookies rejected on api origin",
         ));
     }
-    if cfg.health.is_quarantined(&cfg.upstream_provider) {
+    let Some((sel_provider, sel_base_url, sticky_hit)) = cfg
+        .select_healthy_upstream()
+        .map(|(p, u, s)| (p.to_owned(), u.to_owned(), s))
+    else {
         cfg.metrics.inc(&cfg.metrics.requests_upstream_errors_total);
         return Ok(json_error(
             StatusCode::SERVICE_UNAVAILABLE,
             "upstream provider quarantined by canary probe",
         ));
+    };
+    if !sticky_hit {
+        cfg.metrics.inc(&cfg.metrics.upstream_failovers_total);
     }
 
     let bearer = req
@@ -705,7 +754,7 @@ async fn handle_request(
     };
 
     let up_resp = match send_upstream_head(
-        &cfg.upstream_base_url,
+        &sel_base_url,
         "POST",
         &path,
         &upstream_key,
@@ -755,7 +804,7 @@ async fn handle_request(
             estimate_worst_case_micros(prefill_est, cfg.in_price_per_mtok_micros, 0, 0);
         let att_payload = RouteAttestationPayload {
             request_id,
-            upstream_provider: cfg.upstream_provider.clone(),
+            upstream_provider: sel_provider.clone(),
             model_id,
             zdr_contract_id: tenant.zdr_contract_id,
             cache_hit_tokens: 0,
@@ -784,8 +833,11 @@ async fn handle_request(
             .status(status)
             .header(CONTENT_TYPE, content_type)
             .header(CACHE_CONTROL, "no-cache")
-            .header("x-srx-upstream-provider", &cfg.upstream_provider)
-            .header("x-srx-sticky-hit", "true")
+            .header("x-srx-upstream-provider", &sel_provider)
+            .header(
+                "x-srx-sticky-hit",
+                if sticky_hit { "true" } else { "false" },
+            )
             .header("x-srx-zdr-assurance", "contractual_dpa_pinned")
             .header("x-srx-cost-micros", prefill_cost.to_string())
             .header("x-srx-quota-remaining-micros", quota_remaining.to_string())
@@ -870,7 +922,7 @@ async fn handle_request(
 
     let att_payload = RouteAttestationPayload {
         request_id,
-        upstream_provider: cfg.upstream_provider.clone(),
+        upstream_provider: sel_provider.clone(),
         model_id,
         zdr_contract_id: tenant.zdr_contract_id,
         cache_hit_tokens: cached_tok,
@@ -884,8 +936,11 @@ async fn handle_request(
     let resp = Response::builder()
         .status(status)
         .header(CONTENT_TYPE, content_type)
-        .header("x-srx-upstream-provider", &cfg.upstream_provider)
-        .header("x-srx-sticky-hit", "true")
+        .header("x-srx-upstream-provider", &sel_provider)
+        .header(
+            "x-srx-sticky-hit",
+            if sticky_hit { "true" } else { "false" },
+        )
         .header("x-srx-zdr-assurance", "contractual_dpa_pinned")
         .header("x-srx-cost-micros", cost_micros.to_string())
         .header("x-srx-quota-remaining-micros", quota_remaining.to_string())

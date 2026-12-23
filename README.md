@@ -111,6 +111,9 @@ See [deploy/README.md](deploy/README.md) for hardened container and `systemd` de
 
 Optional `"canary"` block in `gateway.json` enables periodic background probing during `serve` (`interval_secs` floor `10`, automatic quarantine on degraded/corrupted/unreachable responses and recovery on healthy responses).
 
+Optional `"fallback_upstreams"` list (`[{"provider":"secondary","base_url":"https://..."}]`) enables automatic canary-aware failover when the primary upstream is quarantined.
+Failover responses set `x-srx-sticky-hit: false`, sign the active provider in `x-srx-route-attestation`, mark `/readyz` as `"degraded":true`, and increment `srx_gateway_upstream_failovers_total`.
+
 ## Routes and Shutdown
 
 * `GET /healthz`: Liveness probe returning `{"status":"ok","quarantined":<bool>}`.
