@@ -742,3 +742,113 @@ async fn live_canary_probe_quarantines_and_recovers_gateway_route() {
     let _ = ok_sock.read_to_string(&mut ok_resp).await;
     assert!(ok_resp.to_ascii_lowercase().starts_with("http/1.1 200 ok"));
 }
+
+#[test]
+fn cli_keygen_writes_0600_seed_refuses_overwrite_and_loads_in_check() {
+    let dir = std::env::temp_dir().join(format!("srx_gw_keygen_test_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap_or_else(|e| panic!("mkdir: {e}"));
+
+    let key_path = dir.join("nested").join("signing.key");
+    let bin = env!("CARGO_BIN_EXE_srx-gateway");
+
+    let gen_out = std::process::Command::new(bin)
+        .args(["keygen", "--out"])
+        .arg(&key_path)
+        .output()
+        .unwrap_or_else(|e| panic!("run keygen: {e}"));
+    assert!(
+        gen_out.status.success(),
+        "keygen failed: {}",
+        String::from_utf8_lossy(&gen_out.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&gen_out.stdout);
+    let pubkey = stdout
+        .split_whitespace()
+        .find_map(|tok| tok.strip_prefix("pubkey="))
+        .unwrap_or_else(|| panic!("missing pubkey in stdout: {stdout}"))
+        .to_owned();
+    assert_eq!(pubkey.len(), 64);
+
+    let seed = std::fs::read_to_string(&key_path).unwrap_or_else(|e| panic!("read seed: {e}"));
+    assert_eq!(seed.trim().len(), 64);
+    assert!(!stdout.contains(seed.trim()));
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(&key_path)
+            .unwrap_or_else(|e| panic!("meta: {e}"))
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o600);
+    }
+
+    // Second keygen without --force must fail.
+    let dup = std::process::Command::new(bin)
+        .args(["keygen", "--out"])
+        .arg(&key_path)
+        .output()
+        .unwrap_or_else(|e| panic!("run dup keygen: {e}"));
+    assert!(!dup.status.success());
+
+    // Generated key loads cleanly in check and pubkey.
+    let mut upstream_shards = BTreeMap::new();
+    upstream_shards.insert(RiskTier::Vetted, "SRX_TEST_KG_UP".to_owned());
+    let file_cfg = GatewayFileConfig {
+        listen: "127.0.0.1:8798".to_owned(),
+        upstream_base_url: "https://router.huggingface.co".to_owned(),
+        upstream_provider: "hf-inference".to_owned(),
+        signing_key_id: "gw-kg-1".to_owned(),
+        signing_key_path: Some(key_path.display().to_string()),
+        signing_key_hex_env: None,
+        hmac_secret_env: "SRX_TEST_KG_HMAC".to_owned(),
+        in_price_per_mtok_micros: 100_000,
+        out_price_per_mtok_micros: 200_000,
+        pack_caps: PackCaps::default(),
+        tenants: vec![TenantFileEntry {
+            tenant_id: "kg-tenant".to_owned(),
+            key_sha256: None,
+            token_env: Some("SRX_TEST_KG_TOKEN".to_owned()),
+            mode: GatewayMode::Pack,
+            risk_tier: RiskTier::Vetted,
+            zdr_contract_id: "dpa-kg".to_owned(),
+            initial_credit_micros: 0,
+        }],
+        upstream_shards,
+        canary: None,
+    };
+    let cfg_path = dir.join("gateway.json");
+    std::fs::write(
+        &cfg_path,
+        serde_json::to_string_pretty(&file_cfg).unwrap_or_default(),
+    )
+    .unwrap_or_else(|e| panic!("write cfg: {e}"));
+
+    let chk = std::process::Command::new(bin)
+        .args(["check", "--config"])
+        .arg(&cfg_path)
+        .env("SRX_TEST_KG_HMAC", "kg-hmac-secret-at-least-16-bytes")
+        .env("SRX_TEST_KG_UP", "kg-upstream-secret")
+        .env("SRX_TEST_KG_TOKEN", "srx_gw_kg_tenant_token")
+        .output()
+        .unwrap_or_else(|e| panic!("run check: {e}"));
+    assert!(chk.status.success());
+    assert!(String::from_utf8_lossy(&chk.stdout).contains(&pubkey));
+
+    let pk = std::process::Command::new(bin)
+        .args(["pubkey", "--config"])
+        .arg(&cfg_path)
+        .env("SRX_TEST_KG_HMAC", "kg-hmac-secret-at-least-16-bytes")
+        .env("SRX_TEST_KG_UP", "kg-upstream-secret")
+        .env("SRX_TEST_KG_TOKEN", "srx_gw_kg_tenant_token")
+        .output()
+        .unwrap_or_else(|e| panic!("run pubkey: {e}"));
+    assert!(pk.status.success());
+    assert_eq!(
+        String::from_utf8_lossy(&pk.stdout).trim(),
+        format!("gw-kg-1 {pubkey}")
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

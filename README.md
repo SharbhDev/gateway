@@ -66,6 +66,12 @@ Resolve the HMAC secret, tenant tokens, and upstream key shards strictly from en
 }
 ```
 
+Generate a `0600` CSPRNG Ed25519 signing seed without printing the secret:
+
+```text
+srx-gateway keygen --out ./signing.key
+```
+
 Validate a config file and all required environment secrets without binding a port:
 
 ```text

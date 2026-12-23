@@ -7,7 +7,8 @@ use crate::server::GatewayConfig;
 use ed25519_dalek::SigningKey;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
-use std::fs;
+use std::fs::{self, OpenOptions};
+use std::io::Write;
 use std::net::SocketAddr;
 use std::path::Path;
 use thiserror::Error;
@@ -43,6 +44,10 @@ pub enum GatewayConfigError {
     InvalidListenAddr { raw: String, detail: String },
     #[error("config error: {detail}")]
     InvalidConfig { detail: String },
+    #[error("signing key file '{path}' already exists; pass --force to overwrite")]
+    KeyFileExists { path: String },
+    #[error("CSPRNG entropy error: {detail}")]
+    EntropyFailed { detail: String },
 }
 
 /// On-disk JSON configuration for a self-hosted `srx-gateway` instance.
@@ -370,10 +375,87 @@ pub fn load_gateway_config(path: &Path) -> Result<(SocketAddr, GatewayConfig), G
 
 /// Returns the 64-character lowercase hex Ed25519 verifying key for pinning in Sharbh.
 pub fn verifying_key_hex(cfg: &GatewayConfig) -> String {
-    cfg.signing_key
-        .verifying_key()
-        .to_bytes()
-        .iter()
-        .map(|b| format!("{b:02x}"))
-        .collect()
+    encode_hex_lower(&cfg.signing_key.verifying_key().to_bytes())
+}
+
+fn encode_hex_lower(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// Generates a CSPRNG Ed25519 signing seed file (`0600` on Unix) and returns its public key hex.
+pub fn generate_signing_key_file(path: &Path, force: bool) -> Result<String, GatewayConfigError> {
+    if let Ok(meta) = fs::symlink_metadata(path) {
+        if meta.file_type().is_symlink() {
+            return Err(GatewayConfigError::SymlinkRejected {
+                path: path.display().to_string(),
+            });
+        }
+        if !force {
+            return Err(GatewayConfigError::KeyFileExists {
+                path: path.display().to_string(),
+            });
+        }
+    }
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+        && !parent.exists()
+    {
+        fs::create_dir_all(parent).map_err(|e| GatewayConfigError::Io {
+            path: parent.display().to_string(),
+            detail: e.to_string(),
+        })?;
+    }
+
+    let mut seed = Zeroizing::new([0u8; 32]);
+    getrandom::getrandom(&mut *seed).map_err(|e| GatewayConfigError::EntropyFailed {
+        detail: e.to_string(),
+    })?;
+    let mut hex_line = Zeroizing::new(encode_hex_lower(&*seed));
+    hex_line.push('\n');
+
+    let mut opts = OpenOptions::new();
+    opts.write(true);
+    if force {
+        opts.create(true).truncate(true);
+    } else {
+        opts.create_new(true);
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let mut file = opts.open(path).map_err(|e| {
+        if e.kind() == std::io::ErrorKind::AlreadyExists {
+            GatewayConfigError::KeyFileExists {
+                path: path.display().to_string(),
+            }
+        } else {
+            GatewayConfigError::Io {
+                path: path.display().to_string(),
+                detail: e.to_string(),
+            }
+        }
+    })?;
+    #[cfg(unix)]
+    if force {
+        use std::os::unix::fs::PermissionsExt;
+        file.set_permissions(fs::Permissions::from_mode(0o600))
+            .map_err(|e| GatewayConfigError::Io {
+                path: path.display().to_string(),
+                detail: e.to_string(),
+            })?;
+    }
+    file.write_all(hex_line.as_bytes())
+        .map_err(|e| GatewayConfigError::Io {
+            path: path.display().to_string(),
+            detail: e.to_string(),
+        })?;
+    file.sync_all().map_err(|e| GatewayConfigError::Io {
+        path: path.display().to_string(),
+        detail: e.to_string(),
+    })?;
+
+    let sk = SigningKey::from_bytes(&seed);
+    Ok(encode_hex_lower(&sk.verifying_key().to_bytes()))
 }
