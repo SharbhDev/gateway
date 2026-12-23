@@ -96,16 +96,20 @@ Run one configured temperature-0 canary probe and print its JSON verdict:
 srx-gateway canary-once --config ./gateway.json
 ```
 
+Optional `"billing_state_path"` in `gateway.json` saves `metered` balances and active 30-day `pack` usage events atomically with mode `0600`.
+On restart, `srx-gateway` loads persisted balances and skips `initial_credit_micros` for restored `metered` tenants.
+
 Optional `"canary"` block in `gateway.json` enables periodic background probing during `serve` (`interval_secs` floor `10`, automatic quarantine on degraded/corrupted/unreachable responses and recovery on healthy responses).
 
 ## Routes and Shutdown
 
 * `GET /healthz`: Liveness probe returning `{"status":"ok","quarantined":<bool>}`.
 * `GET /readyz`: Readiness probe returning `200 OK` when healthy and `503 Service Unavailable` when canary-quarantined.
+* `GET /metrics`: Zero-PII Prometheus `0.0.4` text endpoint reporting request counters, billed micros, active `pack` streams, quarantine gauge, and snapshot stats.
 * `GET /v1/models`: Authenticated proxy to upstream model listings (rejects cookies, enforces quarantine, returns `x-srx-upstream-provider` and `x-srx-zdr-assurance`).
 * `POST /v1/chat/completions` and `POST /v1/responses`: Blind-streaming inference endpoints with zero-buffering `text/event-stream` SSE passthrough, live `pack` stream slot holding, automatic mid-stream `metered` bill-on-disconnect settlement, `usage` + `cached_tokens` billing, signed `x-srx-route-attestation`, and optional `x-srx-work-class: off_peak_batch` (`0.35x` weight in `pack` mode; cached input weighted at `0.1x`).
 * Wrong HTTP methods return `405 Method Not Allowed` with an `Allow` header.
-* `srx-gateway serve` stops cleanly on `SIGINT` and `SIGTERM`, aborting the canary scheduler task.
+* `srx-gateway serve` stops cleanly on `SIGINT` and `SIGTERM`, flushes the billing snapshot, and aborts the canary scheduler task.
 
 Run the verification suite:
 
