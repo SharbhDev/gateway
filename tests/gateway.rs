@@ -1969,3 +1969,90 @@ async fn tls_termination_serves_https_endpoints_and_enforces_0600_key_guards() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn cli_tenant_keygen_writes_0600_token_hides_secret_and_authenticates() {
+    let dir = std::env::temp_dir().join(format!("srx-gw-tenant-keygen-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let token_path = dir.join("tokens").join("tenant-a.token");
+    let bin = env!("CARGO_BIN_EXE_srx-gateway");
+
+    let out = std::process::Command::new(bin)
+        .args(["tenant-keygen", "--out"])
+        .arg(&token_path)
+        .output()
+        .unwrap_or_else(|e| panic!("run tenant-keygen: {e}"));
+    assert!(
+        out.status.success(),
+        "tenant-keygen failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    let hash_hex = stdout
+        .split("key_sha256=")
+        .nth(1)
+        .unwrap_or_else(|| panic!("missing key_sha256 in {stdout}"))
+        .trim();
+    assert_eq!(hash_hex.len(), 64);
+
+    let token = std::fs::read_to_string(&token_path)
+        .unwrap_or_else(|e| panic!("read token: {e}"))
+        .trim()
+        .to_owned();
+    assert!(token.starts_with("srx_gw_"));
+    assert_eq!(token.len(), 71);
+    assert!(!stdout.contains(&token), "raw token leaked to stdout");
+    assert!(!stderr.contains(&token), "raw token leaked to stderr");
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(&token_path)
+            .unwrap_or_else(|e| panic!("stat token: {e}"))
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o600);
+    }
+
+    let mut digest = [0u8; 32];
+    for i in 0..32 {
+        digest[i] = u8::from_str_radix(&hash_hex[i * 2..i * 2 + 2], 16)
+            .unwrap_or_else(|e| panic!("decode hex: {e}"));
+    }
+    let mut registry = TenantRegistry::new();
+    registry.register_key_sha256(
+        "tenant-a",
+        digest,
+        GatewayMode::Metered,
+        RiskTier::Vetted,
+        "dpa-test",
+    );
+    let authed = registry
+        .authenticate(&token)
+        .unwrap_or_else(|| panic!("tenant-keygen token failed authentication"));
+    assert_eq!(authed.tenant_id, "tenant-a");
+
+    let no_force = std::process::Command::new(bin)
+        .args(["tenant-keygen", "--out"])
+        .arg(&token_path)
+        .output()
+        .unwrap_or_else(|e| panic!("run tenant-keygen no-force: {e}"));
+    assert!(!no_force.status.success());
+
+    let with_force = std::process::Command::new(bin)
+        .args(["tenant-keygen", "--out"])
+        .arg(&token_path)
+        .arg("--force")
+        .output()
+        .unwrap_or_else(|e| panic!("run tenant-keygen force: {e}"));
+    assert!(with_force.status.success());
+    let rotated = std::fs::read_to_string(&token_path)
+        .unwrap_or_else(|e| panic!("read rotated token: {e}"))
+        .trim()
+        .to_owned();
+    assert_ne!(rotated, token);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

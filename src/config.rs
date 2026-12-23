@@ -9,6 +9,7 @@ use ed25519_dalek::SigningKey;
 use rustls::pki_types::pem::PemObject;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, OpenOptions};
 use std::io::{Read, Write};
@@ -624,4 +625,106 @@ pub fn generate_signing_key_file(path: &Path, force: bool) -> Result<String, Gat
 
     let sk = SigningKey::from_bytes(&seed);
     Ok(encode_hex_lower(&sk.verifying_key().to_bytes()))
+}
+
+/// Generates a CSPRNG `srx_gw_<64-hex>` Bearer token file (`0600` on Unix) and returns only its `key_sha256`.
+pub fn generate_tenant_token_file(path: &Path, force: bool) -> Result<String, GatewayConfigError> {
+    if let Ok(meta) = fs::symlink_metadata(path) {
+        if meta.file_type().is_symlink() {
+            return Err(GatewayConfigError::SymlinkRejected {
+                path: path.display().to_string(),
+            });
+        }
+        if !force {
+            return Err(GatewayConfigError::KeyFileExists {
+                path: path.display().to_string(),
+            });
+        }
+    }
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        if let Ok(pm) = fs::symlink_metadata(parent) {
+            if pm.file_type().is_symlink() {
+                return Err(GatewayConfigError::SymlinkRejected {
+                    path: parent.display().to_string(),
+                });
+            }
+            if !pm.file_type().is_dir() {
+                return Err(GatewayConfigError::Io {
+                    path: parent.display().to_string(),
+                    detail: "output parent must be a real directory".to_owned(),
+                });
+            }
+        } else {
+            fs::create_dir_all(parent).map_err(|e| GatewayConfigError::Io {
+                path: parent.display().to_string(),
+                detail: e.to_string(),
+            })?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                fs::set_permissions(parent, fs::Permissions::from_mode(0o700)).map_err(|e| {
+                    GatewayConfigError::Io {
+                        path: parent.display().to_string(),
+                        detail: e.to_string(),
+                    }
+                })?;
+            }
+        }
+    }
+
+    let mut raw = Zeroizing::new([0u8; 32]);
+    getrandom::fill(&mut *raw).map_err(|e| GatewayConfigError::EntropyFailed {
+        detail: e.to_string(),
+    })?;
+    let token = Zeroizing::new(format!("srx_gw_{}", encode_hex_lower(&*raw)));
+    let digest: [u8; 32] = Sha256::digest(token.as_bytes()).into();
+    let digest_hex = encode_hex_lower(&digest);
+    let token_line = Zeroizing::new(format!("{}\n", *token));
+
+    let mut opts = OpenOptions::new();
+    opts.write(true);
+    if force {
+        opts.create(true).truncate(true);
+    } else {
+        opts.create_new(true);
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let mut file = opts.open(path).map_err(|e| {
+        if e.kind() == std::io::ErrorKind::AlreadyExists {
+            GatewayConfigError::KeyFileExists {
+                path: path.display().to_string(),
+            }
+        } else {
+            GatewayConfigError::Io {
+                path: path.display().to_string(),
+                detail: e.to_string(),
+            }
+        }
+    })?;
+    #[cfg(unix)]
+    if force {
+        use std::os::unix::fs::PermissionsExt;
+        file.set_permissions(fs::Permissions::from_mode(0o600))
+            .map_err(|e| GatewayConfigError::Io {
+                path: path.display().to_string(),
+                detail: e.to_string(),
+            })?;
+    }
+    file.write_all(token_line.as_bytes())
+        .map_err(|e| GatewayConfigError::Io {
+            path: path.display().to_string(),
+            detail: e.to_string(),
+        })?;
+    file.sync_all().map_err(|e| GatewayConfigError::Io {
+        path: path.display().to_string(),
+        detail: e.to_string(),
+    })?;
+
+    Ok(digest_hex)
 }

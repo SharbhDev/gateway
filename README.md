@@ -72,6 +72,12 @@ Generate a `0600` CSPRNG Ed25519 signing seed without printing the secret:
 srx-gateway keygen --out ./signing.key
 ```
 
+Mint a `0600` CSPRNG `srx_gw_*` tenant Bearer token and print only its `key_sha256` digest:
+
+```text
+srx-gateway tenant-keygen --out ./tenant-a.token
+```
+
 Validate a config file and all required environment secrets without binding a port:
 
 ```text

@@ -5,7 +5,8 @@
 
 use gateway::canary::CanaryProbeVerdict;
 use gateway::config::{
-    generate_signing_key_file, load_gateway_config, load_gateway_runtime, verifying_key_hex,
+    generate_signing_key_file, generate_tenant_token_file, load_gateway_config,
+    load_gateway_runtime, verifying_key_hex,
 };
 use gateway::server::{run_canary_probe_once, serve_tcp_with_shutdown, spawn_canary_scheduler};
 use std::path::PathBuf;
@@ -20,6 +21,7 @@ fn print_help() {
     println!("  srx-gateway pubkey --config <path>");
     println!("  srx-gateway canary-once --config <path>");
     println!("  srx-gateway keygen --out <path> [--force]");
+    println!("  srx-gateway tenant-keygen --out <path> [--force]");
 }
 
 fn parse_config_arg(args: &mut impl Iterator<Item = String>) -> Result<PathBuf, String> {
@@ -215,6 +217,43 @@ async fn main() -> ExitCode {
             match generate_signing_key_file(&out, force) {
                 Ok(pubkey) => {
                     println!("generated signing key at {} pubkey={pubkey}", out.display());
+                    ExitCode::SUCCESS
+                }
+                Err(e) => {
+                    eprintln!("error: {e}");
+                    ExitCode::FAILURE
+                }
+            }
+        }
+        "tenant-keygen" => {
+            let mut out_path: Option<PathBuf> = None;
+            let mut force = false;
+            while let Some(arg) = args.next() {
+                match arg.as_str() {
+                    "--out" => {
+                        let Some(raw) = args.next() else {
+                            eprintln!("error: --out requires a path");
+                            return ExitCode::FAILURE;
+                        };
+                        out_path = Some(PathBuf::from(raw));
+                    }
+                    "--force" => force = true,
+                    other => {
+                        eprintln!("error: unknown argument '{other}'");
+                        return ExitCode::FAILURE;
+                    }
+                }
+            }
+            let Some(out) = out_path else {
+                eprintln!("error: --out is required");
+                return ExitCode::FAILURE;
+            };
+            match generate_tenant_token_file(&out, force) {
+                Ok(key_sha256) => {
+                    println!(
+                        "generated tenant token at {} (0600) key_sha256={key_sha256}",
+                        out.display()
+                    );
                     ExitCode::SUCCESS
                 }
                 Err(e) => {
