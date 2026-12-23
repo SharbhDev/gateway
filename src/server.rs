@@ -37,6 +37,7 @@ use zeroize::Zeroizing;
 
 const MAX_REQUEST_BODY_BYTES: usize = 16 * 1024 * 1024;
 const MAX_SSE_USAGE_LINE_BYTES: usize = 8 * 1024;
+const TLS_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 const UPSTREAM_TIMEOUT: Duration = Duration::from_secs(30);
 static REQ_SEQ: AtomicU64 = AtomicU64::new(1);
 
@@ -54,6 +55,7 @@ pub struct GatewayConfig {
     pub health: HostHealthRegistry,
     pub metrics: Arc<GatewayMetrics>,
     pub billing_state_path: Option<PathBuf>,
+    pub tls_server_config: Option<Arc<rustls::ServerConfig>>,
     pub in_price_per_mtok_micros: u64,
     pub out_price_per_mtok_micros: u64,
 }
@@ -1136,6 +1138,10 @@ where
     F: std::future::Future<Output = ()> + Send,
 {
     tokio::pin!(shutdown);
+    let tls_acceptor = cfg
+        .tls_server_config
+        .as_ref()
+        .map(|s| tokio_rustls::TlsAcceptor::from(Arc::clone(s)));
     loop {
         let stream = tokio::select! {
             _ = &mut shutdown => break,
@@ -1145,12 +1151,25 @@ where
             }
         };
         let cfg_clone = Arc::clone(&cfg);
+        let acceptor = tls_acceptor.clone();
         tokio::spawn(async move {
-            let io = TokioIo::new(stream);
             let svc = service_fn(move |req| handle_request(req, Arc::clone(&cfg_clone)));
-            let _ = hyper::server::conn::http1::Builder::new()
-                .serve_connection(io, svc)
-                .await;
+            if let Some(acc) = acceptor {
+                let Ok(Ok(tls_stream)) =
+                    tokio::time::timeout(TLS_HANDSHAKE_TIMEOUT, acc.accept(stream)).await
+                else {
+                    return;
+                };
+                let io = TokioIo::new(tls_stream);
+                let _ = hyper::server::conn::http1::Builder::new()
+                    .serve_connection(io, svc)
+                    .await;
+            } else {
+                let io = TokioIo::new(stream);
+                let _ = hyper::server::conn::http1::Builder::new()
+                    .serve_connection(io, svc)
+                    .await;
+            }
         });
     }
     Ok(())

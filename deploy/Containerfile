@@ -1,0 +1,18 @@
+# Multi-stage hardened container image for srx-gateway.
+FROM rust:1.92-slim-bookworm AS builder
+
+WORKDIR /src
+COPY Cargo.toml Cargo.lock VERSION ./
+COPY src ./src
+
+RUN cargo build --release --locked --bin srx-gateway
+
+FROM gcr.io/distroless/cc-debian12:nonroot
+
+COPY --from=builder /src/target/release/srx-gateway /usr/local/bin/srx-gateway
+
+USER nonroot:nonroot
+EXPOSE 8787
+
+ENTRYPOINT ["/usr/local/bin/srx-gateway"]
+CMD ["serve", "--config", "/etc/srx-gateway/gateway.json"]

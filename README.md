@@ -99,6 +99,10 @@ srx-gateway canary-once --config ./gateway.json
 Optional `"billing_state_path"` in `gateway.json` saves `metered` balances and active 30-day `pack` usage events atomically with mode `0600`.
 On restart, `srx-gateway` loads persisted balances and skips `initial_credit_micros` for restored `metered` tenants.
 
+Optional `"tls_cert_path"` and `"tls_key_path"` enable native `tokio-rustls` TLS termination.
+Set both paths together and protect the private key file with mode `0600` or stricter on Unix.
+See [deploy/README.md](deploy/README.md) for hardened container and `systemd` deployment templates.
+
 Optional `"canary"` block in `gateway.json` enables periodic background probing during `serve` (`interval_secs` floor `10`, automatic quarantine on degraded/corrupted/unreachable responses and recovery on healthy responses).
 
 ## Routes and Shutdown

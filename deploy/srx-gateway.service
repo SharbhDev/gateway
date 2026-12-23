@@ -1,0 +1,35 @@
+[Unit]
+Description=Sharbh Gateway (srx-gateway) blind-streaming inference router
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=srx-gateway
+Group=srx-gateway
+EnvironmentFile=/etc/srx-gateway/env
+ExecStart=/usr/local/bin/srx-gateway serve --config /etc/srx-gateway/gateway.json
+KillSignal=SIGTERM
+TimeoutStopSec=15
+Restart=on-failure
+RestartSec=5
+
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+PrivateDevices=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+LockPersonality=true
+MemoryDenyWriteExecute=true
+RestrictAddressFamilies=AF_INET AF_INET6
+RestrictNamespaces=true
+CapabilityBoundingSet=
+AmbientCapabilities=
+SystemCallArchitectures=native
+ReadWritePaths=/var/lib/srx-gateway
+
+[Install]
+WantedBy=multi-user.target

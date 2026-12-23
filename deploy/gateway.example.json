@@ -1,0 +1,43 @@
+{
+  "listen": "0.0.0.0:8787",
+  "upstream_base_url": "https://router.huggingface.co",
+  "upstream_provider": "hf-inference",
+  "signing_key_id": "gw-prod-1",
+  "signing_key_path": "/etc/srx-gateway/signing.key",
+  "hmac_secret_env": "SRX_GW_HMAC_SECRET",
+  "tls_cert_path": "/etc/srx-gateway/tls/fullchain.pem",
+  "tls_key_path": "/etc/srx-gateway/tls/privkey.pem",
+  "billing_state_path": "/var/lib/srx-gateway/billing-state.json",
+  "in_price_per_mtok_micros": 300000,
+  "out_price_per_mtok_micros": 1200000,
+  "pack_caps": {
+    "burst_micros": 500000,
+    "rolling_5h_micros": 2500000,
+    "rolling_30d_micros": 20000000,
+    "max_concurrent_streams": 2
+  },
+  "upstream_shards": {
+    "vetted": "SRX_GW_UPSTREAM_VETTED",
+    "standard": "SRX_GW_UPSTREAM_STANDARD"
+  },
+  "tenants": [
+    {
+      "tenant_id": "team-core",
+      "key_sha256": "0000000000000000000000000000000000000000000000000000000000000000",
+      "mode": "metered",
+      "risk_tier": "vetted",
+      "zdr_contract_id": "dpa-2026-01",
+      "initial_credit_micros": 5000000
+    }
+  ],
+  "canary": {
+    "enabled": true,
+    "interval_secs": 300,
+    "risk_tier": "vetted",
+    "probe_id": "json-sum-v1",
+    "model_id": "deepseek-ai/DeepSeek-V3",
+    "prompt": "Return {\"ok\":true,\"sum\":4}",
+    "required_json_keys": ["ok", "sum"],
+    "expected_canonical_sha256": "0000000000000000000000000000000000000000000000000000000000000000"
+  }
+}

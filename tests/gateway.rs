@@ -214,6 +214,7 @@ async fn live_gateway_injects_sharded_key_cache_key_and_emits_signed_headers() {
         health: HostHealthRegistry::new(),
         metrics: Arc::new(GatewayMetrics::default()),
         billing_state_path: None,
+        tls_server_config: None,
         in_price_per_mtok_micros: 300_000,
         out_price_per_mtok_micros: 1_200_000,
     });
@@ -360,6 +361,8 @@ async fn self_host_config_loader_enforces_secrets_permissions_and_serves_live() 
         ],
         upstream_shards,
         billing_state_path: None,
+        tls_cert_path: None,
+        tls_key_path: None,
         canary: None,
     };
     let cfg_json =
@@ -556,6 +559,8 @@ fn cli_check_and_pubkey_subcommands_work_with_env() {
         }],
         upstream_shards,
         billing_state_path: None,
+        tls_cert_path: None,
+        tls_key_path: None,
         canary: None,
     };
     let cfg_path = dir.join("gateway.json");
@@ -661,6 +666,7 @@ async fn live_canary_probe_quarantines_and_recovers_gateway_route() {
         health: HostHealthRegistry::new(),
         metrics: Arc::new(GatewayMetrics::default()),
         billing_state_path: None,
+        tls_server_config: None,
         in_price_per_mtok_micros: 100_000,
         out_price_per_mtok_micros: 200_000,
     });
@@ -826,6 +832,8 @@ fn cli_keygen_writes_0600_seed_refuses_overwrite_and_loads_in_check() {
         }],
         upstream_shards,
         billing_state_path: None,
+        tls_cert_path: None,
+        tls_key_path: None,
         canary: None,
     };
     let cfg_path = dir.join("gateway.json");
@@ -938,6 +946,7 @@ async fn server_readyz_models_methods_usage_cache_billing_and_graceful_shutdown(
         health: HostHealthRegistry::new(),
         metrics: Arc::new(GatewayMetrics::default()),
         billing_state_path: None,
+        tls_server_config: None,
         in_price_per_mtok_micros: 1_000_000,
         out_price_per_mtok_micros: 2_000_000,
     });
@@ -1189,6 +1198,7 @@ async fn blind_sse_streams_incrementally_holds_pack_slot_and_bills_on_disconnect
         health: HostHealthRegistry::new(),
         metrics: Arc::new(GatewayMetrics::default()),
         billing_state_path: None,
+        tls_server_config: None,
         in_price_per_mtok_micros: 1_000_000,
         out_price_per_mtok_micros: 2_000_000,
     });
@@ -1389,6 +1399,7 @@ async fn blind_sse_settles_exact_usage_and_cached_tokens_for_chat_and_responses(
         health: HostHealthRegistry::new(),
         metrics: Arc::new(GatewayMetrics::default()),
         billing_state_path: None,
+        tls_server_config: None,
         in_price_per_mtok_micros: 1_000_000,
         out_price_per_mtok_micros: 2_000_000,
     });
@@ -1520,6 +1531,7 @@ async fn prometheus_metrics_endpoint_reports_counters_gauges_and_enforces_get() 
         health: HostHealthRegistry::new(),
         metrics: Arc::new(GatewayMetrics::default()),
         billing_state_path: None,
+        tls_server_config: None,
         in_price_per_mtok_micros: 1_000_000,
         out_price_per_mtok_micros: 2_000_000,
     });
@@ -1680,6 +1692,8 @@ async fn billing_ledger_snapshot_persists_across_config_reload_without_double_cr
         ],
         upstream_shards,
         billing_state_path: Some(state_path.display().to_string()),
+        tls_cert_path: None,
+        tls_key_path: None,
         canary: None,
     };
     std::fs::write(
@@ -1783,6 +1797,175 @@ async fn billing_ledger_snapshot_persists_across_config_reload_without_double_cr
         .unwrap_or_else(|e| panic!("pack2: {e}"))
         .remaining_micros;
     assert_eq!(reloaded_pack_rem, 96_000);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn tls_termination_serves_https_endpoints_and_enforces_0600_key_guards() {
+    use rustls::pki_types::ServerName;
+
+    let dir = std::env::temp_dir().join(format!("srx_gw_tls_test_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap_or_else(|e| panic!("mkdir: {e}"));
+
+    let cert =
+        rcgen::generate_simple_self_signed(vec!["localhost".to_owned(), "127.0.0.1".to_owned()])
+            .unwrap_or_else(|e| panic!("rcgen self signed: {e}"));
+    let cert_path = dir.join("cert.pem");
+    let key_path = dir.join("key.pem");
+    std::fs::write(&cert_path, cert.cert.pem()).unwrap_or_else(|e| panic!("write cert: {e}"));
+    std::fs::write(&key_path, cert.key_pair.serialize_pem())
+        .unwrap_or_else(|e| panic!("write key: {e}"));
+
+    let sign_key_path = dir.join("signing.key");
+    std::fs::write(&sign_key_path, format!("{}\n", "77".repeat(32)))
+        .unwrap_or_else(|e| panic!("write sign key: {e}"));
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&sign_key_path, std::fs::Permissions::from_mode(0o600))
+            .unwrap_or_else(|e| panic!("chmod sign key: {e}"));
+        std::fs::set_permissions(&key_path, std::fs::Permissions::from_mode(0o644))
+            .unwrap_or_else(|e| panic!("chmod tls key 0644: {e}"));
+    }
+
+    let mut upstream_shards = BTreeMap::new();
+    upstream_shards.insert(RiskTier::Vetted, "TLS_UP_KEY".to_owned());
+    let base_cfg = GatewayFileConfig {
+        listen: "127.0.0.1:0".to_owned(),
+        upstream_base_url: "http://127.0.0.1:1".to_owned(),
+        upstream_provider: "together".to_owned(),
+        signing_key_id: "gw-tls".to_owned(),
+        signing_key_path: Some(sign_key_path.display().to_string()),
+        signing_key_hex_env: None,
+        hmac_secret_env: "TLS_HMAC".to_owned(),
+        in_price_per_mtok_micros: 100_000,
+        out_price_per_mtok_micros: 200_000,
+        pack_caps: PackCaps::default(),
+        tenants: vec![TenantFileEntry {
+            tenant_id: "t-tls".to_owned(),
+            key_sha256: None,
+            token_env: Some("TLS_TOK".to_owned()),
+            mode: GatewayMode::Pack,
+            risk_tier: RiskTier::Vetted,
+            zdr_contract_id: "dpa-tls".to_owned(),
+            initial_credit_micros: 0,
+        }],
+        upstream_shards,
+        billing_state_path: None,
+        tls_cert_path: Some(cert_path.display().to_string()),
+        tls_key_path: None,
+        canary: None,
+    };
+    let env_fn = |k: &str| match k {
+        "TLS_HMAC" => Some("0123456789abcdef-tls-hmac".to_owned()),
+        "TLS_UP_KEY" => Some("up_tls_key".to_owned()),
+        "TLS_TOK" => Some("srx_gw_tls_secret_1".to_owned()),
+        _ => None,
+    };
+
+    // 1. Partial TLS config (cert without key) fails closed.
+    let cfg_path = dir.join("gateway.json");
+    std::fs::write(
+        &cfg_path,
+        serde_json::to_string_pretty(&base_cfg).unwrap_or_default(),
+    )
+    .unwrap_or_else(|e| panic!("write partial cfg: {e}"));
+    assert!(matches!(
+        load_gateway_runtime_with_env(&cfg_path, env_fn),
+        Err(GatewayConfigError::InvalidConfig { .. })
+    ));
+
+    // 2. Permissive 0644 TLS private key fails closed on Unix.
+    let full_cfg = GatewayFileConfig {
+        tls_key_path: Some(key_path.display().to_string()),
+        ..base_cfg
+    };
+    std::fs::write(
+        &cfg_path,
+        serde_json::to_string_pretty(&full_cfg).unwrap_or_default(),
+    )
+    .unwrap_or_else(|e| panic!("write full cfg: {e}"));
+    #[cfg(unix)]
+    {
+        assert!(matches!(
+            load_gateway_runtime_with_env(&cfg_path, env_fn),
+            Err(GatewayConfigError::UnsafeKeyFilePermissions { .. })
+        ));
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&key_path, std::fs::Permissions::from_mode(0o600))
+            .unwrap_or_else(|e| panic!("chmod tls key 0600: {e}"));
+    }
+
+    // 3. Valid 0600 key loads cleanly and serves HTTPS /healthz, /readyz, and /metrics.
+    let (_, cfg, _) =
+        load_gateway_runtime_with_env(&cfg_path, env_fn).unwrap_or_else(|e| panic!("load: {e}"));
+    assert!(cfg.tls_server_config.is_some());
+
+    let gw_listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .unwrap_or_else(|e| panic!("bind gw: {e}"));
+    let gw_addr = gw_listener
+        .local_addr()
+        .unwrap_or_else(|e| panic!("gw addr: {e}"));
+    let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+    let gw_task = tokio::spawn(serve_on_listener_with_shutdown(
+        gw_listener,
+        Arc::new(cfg),
+        async move {
+            let _ = rx.await;
+        },
+    ));
+
+    let mut roots = rustls::RootCertStore::empty();
+    roots
+        .add(cert.cert.der().clone())
+        .unwrap_or_else(|e| panic!("add root: {e}"));
+    #[allow(deprecated)]
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let client_cfg = rustls::ClientConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .unwrap_or_else(|e| panic!("cli versions: {e}"))
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    let connector = tokio_rustls::TlsConnector::from(Arc::new(client_cfg));
+
+    for (path, expected_substr) in [
+        ("/healthz", r#""status":"ok""#),
+        ("/readyz", r#""ready":true"#),
+        (
+            "/metrics",
+            r#"srx_gateway_upstream_quarantined{provider="together"} 0"#,
+        ),
+    ] {
+        let tcp = tokio::net::TcpStream::connect(gw_addr)
+            .await
+            .unwrap_or_else(|e| panic!("connect {path}: {e}"));
+        let sni = ServerName::try_from("localhost").unwrap_or_else(|e| panic!("sni: {e}"));
+        let mut tls = connector
+            .connect(sni, tcp)
+            .await
+            .unwrap_or_else(|e| panic!("tls handshake {path}: {e}"));
+        let req = format!("GET {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+        tls.write_all(req.as_bytes())
+            .await
+            .unwrap_or_else(|e| panic!("write {path}: {e}"));
+        let mut resp = String::new();
+        let _ = tls.read_to_string(&mut resp).await;
+        assert!(
+            resp.starts_with("HTTP/1.1 200 "),
+            "expected 200 over HTTPS for {path}: {resp}"
+        );
+        assert!(
+            resp.contains(expected_substr),
+            "expected {expected_substr} over HTTPS for {path}: {resp}"
+        );
+    }
+
+    let _ = tx.send(());
+    let serve_res = gw_task.await.unwrap_or_else(|e| panic!("join gw: {e}"));
+    assert!(serve_res.is_ok());
 
     let _ = std::fs::remove_dir_all(&dir);
 }

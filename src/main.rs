@@ -91,7 +91,14 @@ async fn main() -> ExitCode {
             } else {
                 None
             };
-            println!("srx-gateway listening on {listen} key_id={key_id} pubkey={pubkey}");
+            let tls_mode = if cfg_arc.tls_server_config.is_some() {
+                "enabled"
+            } else {
+                "disabled"
+            };
+            println!(
+                "srx-gateway listening on {listen} key_id={key_id} pubkey={pubkey} tls={tls_mode}"
+            );
             let serve_res =
                 serve_tcp_with_shutdown(listen, Arc::clone(&cfg_arc), shutdown_signal()).await;
             cfg_arc.persist_billing_snapshot();
@@ -119,8 +126,13 @@ async fn main() -> ExitCode {
                     return ExitCode::FAILURE;
                 }
             };
+            let tls_mode = if cfg.tls_server_config.is_some() {
+                "enabled"
+            } else {
+                "disabled"
+            };
             println!(
-                "gateway config ok: listen={listen} key_id={} pubkey={}",
+                "gateway config ok: listen={listen} key_id={} pubkey={} tls={tls_mode}",
                 cfg.signing_key_id,
                 verifying_key_hex(&cfg)
             );

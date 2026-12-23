@@ -6,10 +6,12 @@ use crate::metrics::GatewayMetrics;
 use crate::privacy::{RiskTier, TenantRegistry, UpstreamKeyShards};
 use crate::server::GatewayConfig;
 use ed25519_dalek::SigningKey;
+use rustls::pki_types::pem::PemObject;
+use rustls::pki_types::{CertificateDer, PrivateKeyDer};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, OpenOptions};
-use std::io::Write;
+use std::io::{Read, Write};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -18,6 +20,7 @@ use thiserror::Error;
 use zeroize::Zeroizing;
 
 const MIN_HMAC_SECRET_BYTES: usize = 16;
+const MAX_TLS_PEM_BYTES: usize = 256 * 1024;
 
 /// Errors emitted while validating a self-hosted `srx-gateway` configuration file.
 #[derive(Debug, Error)]
@@ -75,6 +78,10 @@ pub struct GatewayFileConfig {
     pub upstream_shards: BTreeMap<RiskTier, String>,
     #[serde(default)]
     pub billing_state_path: Option<String>,
+    #[serde(default)]
+    pub tls_cert_path: Option<String>,
+    #[serde(default)]
+    pub tls_key_path: Option<String>,
     #[serde(default)]
     pub canary: Option<CanaryScheduleConfig>,
 }
@@ -184,6 +191,101 @@ where
     Ok(SigningKey::from_bytes(&seed_bytes))
 }
 
+fn read_bounded_pem(
+    path: &Path,
+    enforce_private_mode: bool,
+) -> Result<Vec<u8>, GatewayConfigError> {
+    let meta = check_no_symlink(path)?;
+    if !meta.file_type().is_file() {
+        return Err(GatewayConfigError::InvalidConfig {
+            detail: format!("TLS PEM path '{}' must be a regular file", path.display()),
+        });
+    }
+    if meta.len() > MAX_TLS_PEM_BYTES as u64 {
+        return Err(GatewayConfigError::InvalidConfig {
+            detail: format!(
+                "TLS PEM file '{}' exceeds {MAX_TLS_PEM_BYTES} byte limit",
+                path.display()
+            ),
+        });
+    }
+    #[cfg(unix)]
+    if enforce_private_mode {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = meta.permissions().mode() & 0o777;
+        if (mode & 0o077) != 0 {
+            return Err(GatewayConfigError::UnsafeKeyFilePermissions {
+                path: path.display().to_string(),
+                mode,
+            });
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = enforce_private_mode;
+    let file = fs::File::open(path).map_err(|e| GatewayConfigError::Io {
+        path: path.display().to_string(),
+        detail: e.to_string(),
+    })?;
+    let mut buf = Vec::new();
+    file.take((MAX_TLS_PEM_BYTES as u64).saturating_add(1))
+        .read_to_end(&mut buf)
+        .map_err(|e| GatewayConfigError::Io {
+            path: path.display().to_string(),
+            detail: e.to_string(),
+        })?;
+    if buf.len() > MAX_TLS_PEM_BYTES {
+        return Err(GatewayConfigError::InvalidConfig {
+            detail: format!(
+                "TLS PEM file '{}' exceeds {MAX_TLS_PEM_BYTES} byte limit",
+                path.display()
+            ),
+        });
+    }
+    Ok(buf)
+}
+
+/// Loads a fail-closed `rustls` TLS server config from PEM certificate chain and `0600` private key.
+pub fn load_tls_server_config(
+    cert_path: &Path,
+    key_path: &Path,
+) -> Result<Arc<rustls::ServerConfig>, GatewayConfigError> {
+    let cert_bytes = read_bounded_pem(cert_path, false)?;
+    let key_bytes = Zeroizing::new(read_bounded_pem(key_path, true)?);
+    let mut certs = Vec::new();
+    for entry in CertificateDer::pem_slice_iter(&cert_bytes) {
+        let cert = entry.map_err(|e| GatewayConfigError::InvalidConfig {
+            detail: format!("invalid TLS certificate PEM '{}': {e}", cert_path.display()),
+        })?;
+        certs.push(cert);
+    }
+    if certs.is_empty() {
+        return Err(GatewayConfigError::InvalidConfig {
+            detail: format!(
+                "TLS certificate file '{}' contains no certificates",
+                cert_path.display()
+            ),
+        });
+    }
+    let key = PrivateKeyDer::from_pem_slice(&key_bytes).map_err(|e| {
+        GatewayConfigError::InvalidConfig {
+            detail: format!("invalid TLS private key PEM '{}': {e}", key_path.display()),
+        }
+    })?;
+    #[allow(deprecated)]
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let server_cfg = rustls::ServerConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .map_err(|e| GatewayConfigError::InvalidConfig {
+            detail: format!("rustls protocol versions: {e}"),
+        })?
+        .with_no_client_auth()
+        .with_single_cert(certs, key)
+        .map_err(|e| GatewayConfigError::InvalidConfig {
+            detail: format!("invalid TLS cert/key pair: {e}"),
+        })?;
+    Ok(Arc::new(server_cfg))
+}
+
 /// Loads a self-hosted [`GatewayConfig`] and optional [`CanaryScheduleConfig`].
 pub fn load_gateway_runtime_with_env<F>(
     path: &Path,
@@ -217,6 +319,25 @@ where
             })?;
 
     let signing_key = load_signing_key(&file_cfg, &env_lookup)?;
+    let tls_server_config = match (
+        file_cfg.tls_cert_path.as_deref(),
+        file_cfg.tls_key_path.as_deref(),
+    ) {
+        (Some(cert_p), Some(key_p)) => {
+            if cert_p.trim().is_empty() || key_p.trim().is_empty() {
+                return Err(GatewayConfigError::InvalidConfig {
+                    detail: "tls_cert_path and tls_key_path must not be empty".to_owned(),
+                });
+            }
+            Some(load_tls_server_config(Path::new(cert_p), Path::new(key_p))?)
+        }
+        (None, None) => None,
+        _ => {
+            return Err(GatewayConfigError::InvalidConfig {
+                detail: "set both tls_cert_path and tls_key_path or neither".to_owned(),
+            });
+        }
+    };
 
     let hmac_raw = env_lookup(&file_cfg.hmac_secret_env).ok_or_else(|| {
         GatewayConfigError::MissingSecretEnv {
@@ -387,6 +508,7 @@ where
         health: HostHealthRegistry::new(),
         metrics: Arc::new(GatewayMetrics::default()),
         billing_state_path,
+        tls_server_config,
         in_price_per_mtok_micros: file_cfg.in_price_per_mtok_micros,
         out_price_per_mtok_micros: file_cfg.out_price_per_mtok_micros,
     };
