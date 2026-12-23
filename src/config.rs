@@ -573,7 +573,7 @@ pub fn generate_signing_key_file(path: &Path, force: bool) -> Result<String, Gat
     }
 
     let mut seed = Zeroizing::new([0u8; 32]);
-    getrandom::getrandom(&mut *seed).map_err(|e| GatewayConfigError::EntropyFailed {
+    getrandom::fill(&mut *seed).map_err(|e| GatewayConfigError::EntropyFailed {
         detail: e.to_string(),
     })?;
     let mut hex_line = Zeroizing::new(encode_hex_lower(&*seed));
