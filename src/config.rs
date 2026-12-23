@@ -1,7 +1,8 @@
 //! Fail-closed self-host JSON configuration loader and secret-env resolver for `srx-gateway`.
 
-use crate::billing::{GatewayMode, MeteredLedger, PackCaps, PackLedger};
+use crate::billing::{GatewayMode, MeteredLedger, PackCaps, PackLedger, load_billing_snapshot};
 use crate::canary::{CanaryScheduleConfig, HostHealthRegistry};
+use crate::metrics::GatewayMetrics;
 use crate::privacy::{RiskTier, TenantRegistry, UpstreamKeyShards};
 use crate::server::GatewayConfig;
 use ed25519_dalek::SigningKey;
@@ -10,7 +11,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::net::SocketAddr;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::{SystemTime, UNIX_EPOCH};
 use thiserror::Error;
 use zeroize::Zeroizing;
 
@@ -70,6 +73,8 @@ pub struct GatewayFileConfig {
     pub pack_caps: PackCaps,
     pub tenants: Vec<TenantFileEntry>,
     pub upstream_shards: BTreeMap<RiskTier, String>,
+    #[serde(default)]
+    pub billing_state_path: Option<String>,
     #[serde(default)]
     pub canary: Option<CanaryScheduleConfig>,
 }
@@ -244,6 +249,40 @@ where
 
     let mut tenants = TenantRegistry::new();
     let metered = MeteredLedger::new();
+    let pack = PackLedger::new(file_cfg.pack_caps);
+    let now_secs = i64::try_from(
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs(),
+    )
+    .unwrap_or(i64::MAX);
+    let mut restored_metered_ids: BTreeSet<String> = BTreeSet::new();
+    let billing_state_path = if let Some(ref raw_path) = file_cfg.billing_state_path {
+        if raw_path.trim().is_empty() {
+            return Err(GatewayConfigError::InvalidConfig {
+                detail: "billing_state_path must not be empty".to_owned(),
+            });
+        }
+        let state_path = PathBuf::from(raw_path);
+        if let Some(snapshot) = load_billing_snapshot(&state_path)
+            .map_err(|detail| GatewayConfigError::InvalidConfig { detail })?
+        {
+            restored_metered_ids.extend(snapshot.metered_balances_micros.keys().cloned());
+            metered
+                .restore_balances(&snapshot.metered_balances_micros)
+                .map_err(|e| GatewayConfigError::InvalidConfig {
+                    detail: e.to_string(),
+                })?;
+            pack.restore_events(&snapshot.pack_events, now_secs)
+                .map_err(|e| GatewayConfigError::InvalidConfig {
+                    detail: e.to_string(),
+                })?;
+        }
+        Some(state_path)
+    } else {
+        None
+    };
     let mut seen_ids = BTreeSet::new();
     for entry in &file_cfg.tenants {
         if entry.tenant_id.trim().is_empty() {
@@ -301,7 +340,10 @@ where
                 });
             }
         }
-        if entry.mode == GatewayMode::Metered && entry.initial_credit_micros > 0 {
+        if entry.mode == GatewayMode::Metered
+            && entry.initial_credit_micros > 0
+            && !restored_metered_ids.contains(&entry.tenant_id)
+        {
             metered
                 .credit(&entry.tenant_id, entry.initial_credit_micros)
                 .map_err(|e| GatewayConfigError::InvalidConfig {
@@ -341,8 +383,10 @@ where
         tenants,
         key_shards,
         metered,
-        pack: PackLedger::new(file_cfg.pack_caps),
+        pack,
         health: HostHealthRegistry::new(),
+        metrics: Arc::new(GatewayMetrics::default()),
+        billing_state_path,
         in_price_per_mtok_micros: file_cfg.in_price_per_mtok_micros,
         out_price_per_mtok_micros: file_cfg.out_price_per_mtok_micros,
     };

@@ -1,0 +1,181 @@
+//! Zero-PII Prometheus Exposition Format `0.0.4` metrics for `srx-gateway`.
+
+use crate::billing::{MeteredLedger, PackLedger};
+use std::fmt::Write as _;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+/// Process-local atomic counters rendered at `GET /metrics` with zero tenant PII.
+#[derive(Debug, Default)]
+pub struct GatewayMetrics {
+    pub requests_total: AtomicU64,
+    pub requests_metered_total: AtomicU64,
+    pub requests_pack_total: AtomicU64,
+    pub requests_sse_total: AtomicU64,
+    pub requests_unauthorized_total: AtomicU64,
+    pub requests_rate_limited_total: AtomicU64,
+    pub requests_upstream_errors_total: AtomicU64,
+    pub metered_billed_micros_total: AtomicU64,
+    pub pack_weighted_micros_total: AtomicU64,
+    pub sse_disconnect_settlements_total: AtomicU64,
+    pub billing_snapshots_saved_total: AtomicU64,
+    pub billing_snapshots_failed_total: AtomicU64,
+}
+
+fn escape_label_value(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for ch in raw.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '\n' => out.push_str("\\n"),
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+impl GatewayMetrics {
+    /// Increments a counter by `1` using relaxed ordering.
+    pub fn inc(&self, counter: &AtomicU64) {
+        counter.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Adds `delta` to a counter using relaxed ordering.
+    pub fn add(&self, counter: &AtomicU64, delta: u64) {
+        counter.fetch_add(delta, Ordering::Relaxed);
+    }
+
+    /// Renders all counters and live ledger gauges in Prometheus `0.0.4` text format.
+    pub fn render_prometheus(
+        &self,
+        upstream_provider: &str,
+        quarantined: bool,
+        metered: &MeteredLedger,
+        pack: &PackLedger,
+    ) -> String {
+        let provider = escape_label_value(upstream_provider);
+        let (metered_tenants, metered_balance, metered_reserved) = metered.snapshot_stats();
+        let (_pack_tenants, pack_active_streams) = pack.snapshot_stats();
+        let mut out = String::with_capacity(1536);
+
+        let write_counter = |buf: &mut String, name: &str, help: &str, val: u64| {
+            let _ = writeln!(buf, "# HELP {name} {help}");
+            let _ = writeln!(buf, "# TYPE {name} counter");
+            let _ = writeln!(buf, "{name} {val}");
+        };
+
+        write_counter(
+            &mut out,
+            "srx_gateway_requests_total",
+            "Total authenticated or unauthenticated API requests received.",
+            self.requests_total.load(Ordering::Relaxed),
+        );
+        write_counter(
+            &mut out,
+            "srx_gateway_requests_metered_total",
+            "Total admitted metered inference requests.",
+            self.requests_metered_total.load(Ordering::Relaxed),
+        );
+        write_counter(
+            &mut out,
+            "srx_gateway_requests_pack_total",
+            "Total admitted pack inference requests.",
+            self.requests_pack_total.load(Ordering::Relaxed),
+        );
+        write_counter(
+            &mut out,
+            "srx_gateway_requests_sse_total",
+            "Total streaming text/event-stream responses started.",
+            self.requests_sse_total.load(Ordering::Relaxed),
+        );
+        write_counter(
+            &mut out,
+            "srx_gateway_requests_unauthorized_total",
+            "Total requests rejected with HTTP 401.",
+            self.requests_unauthorized_total.load(Ordering::Relaxed),
+        );
+        write_counter(
+            &mut out,
+            "srx_gateway_requests_rate_limited_total",
+            "Total requests denied by balance, bulk-wave, or rolling quota limits.",
+            self.requests_rate_limited_total.load(Ordering::Relaxed),
+        );
+        write_counter(
+            &mut out,
+            "srx_gateway_requests_upstream_errors_total",
+            "Total upstream or quarantine errors returning HTTP 502 or 503.",
+            self.requests_upstream_errors_total.load(Ordering::Relaxed),
+        );
+        write_counter(
+            &mut out,
+            "srx_gateway_metered_billed_micros_total",
+            "Cumulative metered USD micros settled.",
+            self.metered_billed_micros_total.load(Ordering::Relaxed),
+        );
+        write_counter(
+            &mut out,
+            "srx_gateway_pack_weighted_micros_total",
+            "Cumulative pack weighted wholesale USD micros recorded.",
+            self.pack_weighted_micros_total.load(Ordering::Relaxed),
+        );
+        write_counter(
+            &mut out,
+            "srx_gateway_sse_disconnect_settlements_total",
+            "Total SSE streams settled after disconnect or upstream error.",
+            self.sse_disconnect_settlements_total
+                .load(Ordering::Relaxed),
+        );
+        write_counter(
+            &mut out,
+            "srx_gateway_billing_snapshots_saved_total",
+            "Total billing ledger snapshots written atomically to disk.",
+            self.billing_snapshots_saved_total.load(Ordering::Relaxed),
+        );
+        write_counter(
+            &mut out,
+            "srx_gateway_billing_snapshots_failed_total",
+            "Total billing ledger snapshot persistence failures.",
+            self.billing_snapshots_failed_total.load(Ordering::Relaxed),
+        );
+
+        let _ = writeln!(
+            out,
+            "# HELP srx_gateway_upstream_quarantined Whether the upstream provider is quarantined by canary probes."
+        );
+        let _ = writeln!(out, "# TYPE srx_gateway_upstream_quarantined gauge");
+        let _ = writeln!(
+            out,
+            "srx_gateway_upstream_quarantined{{provider=\"{provider}\"}} {}",
+            u8::from(quarantined)
+        );
+        let _ = writeln!(
+            out,
+            "# HELP srx_gateway_metered_tenants Number of metered tenant accounts tracked."
+        );
+        let _ = writeln!(out, "# TYPE srx_gateway_metered_tenants gauge");
+        let _ = writeln!(out, "srx_gateway_metered_tenants {metered_tenants}");
+        let _ = writeln!(
+            out,
+            "# HELP srx_gateway_metered_balance_micros Total metered prepaid balance in USD micros."
+        );
+        let _ = writeln!(out, "# TYPE srx_gateway_metered_balance_micros gauge");
+        let _ = writeln!(out, "srx_gateway_metered_balance_micros {metered_balance}");
+        let _ = writeln!(
+            out,
+            "# HELP srx_gateway_metered_reserved_micros Total metered in-flight reserved USD micros."
+        );
+        let _ = writeln!(out, "# TYPE srx_gateway_metered_reserved_micros gauge");
+        let _ = writeln!(
+            out,
+            "srx_gateway_metered_reserved_micros {metered_reserved}"
+        );
+        let _ = writeln!(
+            out,
+            "# HELP srx_gateway_pack_active_streams Number of active concurrent pack streams."
+        );
+        let _ = writeln!(out, "# TYPE srx_gateway_pack_active_streams gauge");
+        let _ = writeln!(out, "srx_gateway_pack_active_streams {pack_active_streams}");
+
+        out
+    }
+}

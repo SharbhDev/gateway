@@ -13,10 +13,13 @@ use gateway::canary::{
 };
 use gateway::config::{
     GatewayConfigError, GatewayFileConfig, TenantFileEntry, load_gateway_config_with_env,
-    verifying_key_hex,
+    load_gateway_runtime_with_env, verifying_key_hex,
 };
+use gateway::metrics::GatewayMetrics;
 use gateway::privacy::{RiskTier, TenantRegistry, UpstreamKeyShards, derive_prompt_cache_key};
-use gateway::server::{GatewayConfig, run_canary_probe_once, serve_on_listener};
+use gateway::server::{
+    GatewayConfig, run_canary_probe_once, serve_on_listener, serve_on_listener_with_shutdown,
+};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex};
@@ -209,6 +212,8 @@ async fn live_gateway_injects_sharded_key_cache_key_and_emits_signed_headers() {
         metered,
         pack: PackLedger::new(PackCaps::default()),
         health: HostHealthRegistry::new(),
+        metrics: Arc::new(GatewayMetrics::default()),
+        billing_state_path: None,
         in_price_per_mtok_micros: 300_000,
         out_price_per_mtok_micros: 1_200_000,
     });
@@ -354,6 +359,7 @@ async fn self_host_config_loader_enforces_secrets_permissions_and_serves_live() 
             },
         ],
         upstream_shards,
+        billing_state_path: None,
         canary: None,
     };
     let cfg_json =
@@ -549,6 +555,7 @@ fn cli_check_and_pubkey_subcommands_work_with_env() {
             initial_credit_micros: 0,
         }],
         upstream_shards,
+        billing_state_path: None,
         canary: None,
     };
     let cfg_path = dir.join("gateway.json");
@@ -652,6 +659,8 @@ async fn live_canary_probe_quarantines_and_recovers_gateway_route() {
         metered: MeteredLedger::new(),
         pack: PackLedger::new(PackCaps::default()),
         health: HostHealthRegistry::new(),
+        metrics: Arc::new(GatewayMetrics::default()),
+        billing_state_path: None,
         in_price_per_mtok_micros: 100_000,
         out_price_per_mtok_micros: 200_000,
     });
@@ -816,6 +825,7 @@ fn cli_keygen_writes_0600_seed_refuses_overwrite_and_loads_in_check() {
             initial_credit_micros: 0,
         }],
         upstream_shards,
+        billing_state_path: None,
         canary: None,
     };
     let cfg_path = dir.join("gateway.json");
@@ -926,6 +936,8 @@ async fn server_readyz_models_methods_usage_cache_billing_and_graceful_shutdown(
         metered: MeteredLedger::new(),
         pack: PackLedger::new(PackCaps::default()),
         health: HostHealthRegistry::new(),
+        metrics: Arc::new(GatewayMetrics::default()),
+        billing_state_path: None,
         in_price_per_mtok_micros: 1_000_000,
         out_price_per_mtok_micros: 2_000_000,
     });
@@ -1175,6 +1187,8 @@ async fn blind_sse_streams_incrementally_holds_pack_slot_and_bills_on_disconnect
         metered,
         pack: PackLedger::new(PackCaps::default()),
         health: HostHealthRegistry::new(),
+        metrics: Arc::new(GatewayMetrics::default()),
+        billing_state_path: None,
         in_price_per_mtok_micros: 1_000_000,
         out_price_per_mtok_micros: 2_000_000,
     });
@@ -1373,6 +1387,8 @@ async fn blind_sse_settles_exact_usage_and_cached_tokens_for_chat_and_responses(
         metered,
         pack,
         health: HostHealthRegistry::new(),
+        metrics: Arc::new(GatewayMetrics::default()),
+        billing_state_path: None,
         in_price_per_mtok_micros: 1_000_000,
         out_price_per_mtok_micros: 2_000_000,
     });
@@ -1446,4 +1462,327 @@ async fn blind_sse_settles_exact_usage_and_cached_tokens_for_chat_and_responses(
     let serve_res = gw_task.await.unwrap_or_else(|e| panic!("join gw: {e}"));
     assert!(serve_res.is_ok());
     let _ = up_srv.await;
+}
+
+#[tokio::test]
+async fn prometheus_metrics_endpoint_reports_counters_gauges_and_enforces_get() {
+    let up_listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .unwrap_or_else(|e| panic!("bind up: {e}"));
+    let up_addr = up_listener
+        .local_addr()
+        .unwrap_or_else(|e| panic!("up addr: {e}"));
+    let up_srv = tokio::spawn(async move {
+        if let Ok((mut sock, _)) = up_listener.accept().await {
+            let mut buf = vec![0u8; 4096];
+            let _ = sock.read(&mut buf).await;
+            let body = r#"{"id":"ok","choices":[{"message":{"content":"hi"}}],"usage":{"prompt_tokens":1000,"completion_tokens":500}}"#;
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = sock.write_all(resp.as_bytes()).await;
+        }
+    });
+
+    let mut tenants = TenantRegistry::new();
+    tenants.register_key(
+        "secret-tenant-metered",
+        "srx_gw_metrics_metered",
+        GatewayMode::Metered,
+        RiskTier::Vetted,
+        "dpa-m",
+    );
+    tenants.register_key(
+        "secret-tenant-pack",
+        "srx_gw_metrics_pack",
+        GatewayMode::Pack,
+        RiskTier::Vetted,
+        "dpa-p",
+    );
+    let mut key_shards = UpstreamKeyShards::new();
+    key_shards.insert(RiskTier::Vetted, "upstream-metrics-key");
+    let metered = MeteredLedger::new();
+    metered
+        .credit("secret-tenant-metered", 50_000)
+        .unwrap_or_else(|e| panic!("credit: {e}"));
+
+    let cfg = Arc::new(GatewayConfig {
+        upstream_base_url: format!("http://{up_addr}"),
+        upstream_provider: "together".to_owned(),
+        signing_key_id: "gw-metrics".to_owned(),
+        signing_key: SigningKey::from_bytes(&[0x55u8; 32]),
+        hmac_secret: Zeroizing::new(b"0123456789abcdef-metrics".to_vec()),
+        tenants,
+        key_shards,
+        metered,
+        pack: PackLedger::new(PackCaps::default()),
+        health: HostHealthRegistry::new(),
+        metrics: Arc::new(GatewayMetrics::default()),
+        billing_state_path: None,
+        in_price_per_mtok_micros: 1_000_000,
+        out_price_per_mtok_micros: 2_000_000,
+    });
+    let gw_listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .unwrap_or_else(|e| panic!("bind gw: {e}"));
+    let gw_addr = gw_listener
+        .local_addr()
+        .unwrap_or_else(|e| panic!("gw addr: {e}"));
+    let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+    let gw_task = tokio::spawn(serve_on_listener_with_shutdown(
+        gw_listener,
+        cfg,
+        async move {
+            let _ = rx.await;
+        },
+    ));
+
+    // POST /metrics -> 405 Method Not Allowed with Allow: GET.
+    let bad_method = raw_http_request(
+        gw_addr,
+        "POST /metrics HTTP/1.1\r\nHost: localhost\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+    )
+    .await;
+    assert!(bad_method.starts_with("HTTP/1.1 405 "));
+    assert!(bad_method.to_ascii_lowercase().contains("allow: get"));
+
+    // Initial GET /metrics.
+    let m0 = raw_http_request(
+        gw_addr,
+        "GET /metrics HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+    )
+    .await;
+    assert!(m0.starts_with("HTTP/1.1 200 "));
+    assert!(m0.contains("text/plain; version=0.0.4"));
+    assert!(m0.contains("srx_gateway_upstream_quarantined{provider=\"together\"} 0"));
+
+    // 1. Unauthorized -> 401.
+    let unauth = raw_http_request(
+        gw_addr,
+        "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer bad\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+    )
+    .await;
+    assert!(unauth.starts_with("HTTP/1.1 401 "));
+
+    // 2. Metered inference -> 200 (1000*1 + 500*2 = 2000 micros).
+    let req_body = r#"{"model":"m","max_tokens":1000,"messages":[{"role":"user","content":"hi"}]}"#;
+    let ok_req = format!(
+        "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer srx_gw_metrics_metered\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{req_body}",
+        req_body.len()
+    );
+    let ok_resp = raw_http_request(gw_addr, &ok_req).await;
+    assert!(ok_resp.starts_with("HTTP/1.1 200 "));
+
+    // 3. Pack bulk wave -> 403.
+    let bulk_req = format!(
+        "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer srx_gw_metrics_pack\r\nx-srx-bulk-wave: true\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{req_body}",
+        req_body.len()
+    );
+    let bulk_resp = raw_http_request(gw_addr, &bulk_req).await;
+    assert!(bulk_resp.starts_with("HTTP/1.1 403 "));
+
+    let m1 = raw_http_request(
+        gw_addr,
+        "GET /metrics HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+    )
+    .await;
+    assert!(m1.contains("srx_gateway_requests_total 3"));
+    assert!(m1.contains("srx_gateway_requests_unauthorized_total 1"));
+    assert!(m1.contains("srx_gateway_requests_metered_total 1"));
+    assert!(m1.contains("srx_gateway_requests_rate_limited_total 1"));
+    assert!(m1.contains("srx_gateway_metered_billed_micros_total 2000"));
+    assert!(m1.contains("srx_gateway_metered_balance_micros 48000"));
+    assert!(!m1.contains("secret-tenant-metered"));
+    assert!(!m1.contains("secret-tenant-pack"));
+    assert!(!m1.contains("srx_gw_metrics_"));
+
+    let _ = tx.send(());
+    let _ = gw_task.await;
+    let _ = up_srv.await;
+}
+
+#[tokio::test]
+async fn billing_ledger_snapshot_persists_across_config_reload_without_double_credit() {
+    let dir = std::env::temp_dir().join(format!("srx_gw_billing_persist_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap_or_else(|e| panic!("mkdir: {e}"));
+    let state_path = dir.join("billing-state.json");
+    let cfg_path = dir.join("gateway.json");
+    let key_path = dir.join("signing.key");
+    std::fs::write(&key_path, format!("{}\n", "44".repeat(32)))
+        .unwrap_or_else(|e| panic!("write key: {e}"));
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&key_path, std::fs::Permissions::from_mode(0o600))
+            .unwrap_or_else(|e| panic!("chmod key: {e}"));
+    }
+
+    let up_listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .unwrap_or_else(|e| panic!("bind up: {e}"));
+    let up_addr = up_listener
+        .local_addr()
+        .unwrap_or_else(|e| panic!("up addr: {e}"));
+    let up_srv = tokio::spawn(async move {
+        for _ in 0..2 {
+            if let Ok((mut sock, _)) = up_listener.accept().await {
+                let mut buf = vec![0u8; 4096];
+                let _ = sock.read(&mut buf).await;
+                let body = r#"{"id":"ok","choices":[{"message":{"content":"hi"}}],"usage":{"prompt_tokens":2000,"completion_tokens":1000}}"#;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+            }
+        }
+    });
+
+    let mut upstream_shards = BTreeMap::new();
+    upstream_shards.insert(RiskTier::Vetted, "PERSIST_UP_KEY".to_owned());
+    let file_cfg = GatewayFileConfig {
+        listen: "127.0.0.1:0".to_owned(),
+        upstream_base_url: format!("http://{up_addr}"),
+        upstream_provider: "together".to_owned(),
+        signing_key_id: "gw-persist".to_owned(),
+        signing_key_path: Some(key_path.display().to_string()),
+        signing_key_hex_env: None,
+        hmac_secret_env: "PERSIST_HMAC".to_owned(),
+        in_price_per_mtok_micros: 1_000_000,
+        out_price_per_mtok_micros: 2_000_000,
+        pack_caps: PackCaps {
+            burst_micros: 100_000,
+            rolling_5h_micros: 100_000,
+            rolling_30d_micros: 100_000,
+            max_concurrent_streams: 2,
+        },
+        tenants: vec![
+            TenantFileEntry {
+                tenant_id: "p-metered".to_owned(),
+                key_sha256: None,
+                token_env: Some("PERSIST_METERED_TOK".to_owned()),
+                mode: GatewayMode::Metered,
+                risk_tier: RiskTier::Vetted,
+                zdr_contract_id: "dpa-pm".to_owned(),
+                initial_credit_micros: 500_000,
+            },
+            TenantFileEntry {
+                tenant_id: "p-pack".to_owned(),
+                key_sha256: None,
+                token_env: Some("PERSIST_PACK_TOK".to_owned()),
+                mode: GatewayMode::Pack,
+                risk_tier: RiskTier::Vetted,
+                zdr_contract_id: "dpa-pp".to_owned(),
+                initial_credit_micros: 0,
+            },
+        ],
+        upstream_shards,
+        billing_state_path: Some(state_path.display().to_string()),
+        canary: None,
+    };
+    std::fs::write(
+        &cfg_path,
+        serde_json::to_string_pretty(&file_cfg).unwrap_or_default(),
+    )
+    .unwrap_or_else(|e| panic!("write cfg: {e}"));
+
+    let env_fn = |k: &str| match k {
+        "PERSIST_HMAC" => Some("0123456789abcdef-persist-hmac".to_owned()),
+        "PERSIST_UP_KEY" => Some("up_persist_secret".to_owned()),
+        "PERSIST_METERED_TOK" => Some("srx_gw_persist_metered".to_owned()),
+        "PERSIST_PACK_TOK" => Some("srx_gw_persist_pack".to_owned()),
+        _ => None,
+    };
+    let (_, cfg1, _) =
+        load_gateway_runtime_with_env(&cfg_path, env_fn).unwrap_or_else(|e| panic!("load1: {e}"));
+    let metrics1 = Arc::clone(&cfg1.metrics);
+    let metered1 = cfg1.metered.clone();
+    let cfg1_arc = Arc::new(cfg1);
+
+    let gw_listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .unwrap_or_else(|e| panic!("bind gw: {e}"));
+    let gw_addr = gw_listener
+        .local_addr()
+        .unwrap_or_else(|e| panic!("gw addr: {e}"));
+    let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+    let gw_task = tokio::spawn(serve_on_listener_with_shutdown(
+        gw_listener,
+        cfg1_arc,
+        async move {
+            let _ = rx.await;
+        },
+    ));
+
+    let req_body = r#"{"model":"m","max_tokens":2000,"messages":[{"role":"user","content":"hi"}]}"#;
+    let m_req = format!(
+        "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer srx_gw_persist_metered\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{req_body}",
+        req_body.len()
+    );
+    assert!(
+        raw_http_request(gw_addr, &m_req)
+            .await
+            .starts_with("HTTP/1.1 200 ")
+    );
+    let p_req = format!(
+        "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer srx_gw_persist_pack\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{req_body}",
+        req_body.len()
+    );
+    assert!(
+        raw_http_request(gw_addr, &p_req)
+            .await
+            .starts_with("HTTP/1.1 200 ")
+    );
+
+    let post_spend_avail = metered1
+        .available_micros("p-metered")
+        .unwrap_or_else(|e| panic!("avail1: {e}"));
+    assert_eq!(post_spend_avail, 496_000);
+    assert!(
+        metrics1
+            .billing_snapshots_saved_total
+            .load(std::sync::atomic::Ordering::Relaxed)
+            >= 2
+    );
+    assert!(state_path.exists());
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::symlink_metadata(&state_path)
+            .unwrap_or_else(|e| panic!("stat state: {e}"))
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o600);
+    }
+
+    let _ = tx.send(());
+    let _ = gw_task.await;
+    let _ = up_srv.await;
+
+    // Reload from same config + snapshot (simulates full process restart).
+    let (_, cfg2, _) =
+        load_gateway_runtime_with_env(&cfg_path, env_fn).unwrap_or_else(|e| panic!("load2: {e}"));
+    let reloaded_avail = cfg2
+        .metered
+        .available_micros("p-metered")
+        .unwrap_or_else(|e| panic!("avail2: {e}"));
+    assert_eq!(
+        reloaded_avail, 496_000,
+        "must restore exact post-spend balance without re-crediting initial_credit_micros"
+    );
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs() as i64;
+    let reloaded_pack_rem = cfg2
+        .pack
+        .record_usage("p-pack", 0, now)
+        .unwrap_or_else(|e| panic!("pack2: {e}"))
+        .remaining_micros;
+    assert_eq!(reloaded_pack_rem, 96_000);
+
+    let _ = std::fs::remove_dir_all(&dir);
 }

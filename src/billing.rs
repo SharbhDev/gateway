@@ -2,8 +2,17 @@
 
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, VecDeque};
+use std::fs::{self, OpenOptions};
+use std::io::{Read, Write};
+use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use thiserror::Error;
+
+/// Schema version written to persisted [`BillingLedgerSnapshot`] JSON files.
+pub const BILLING_SNAPSHOT_SCHEMA_VERSION: u32 = 1;
+const MAX_BILLING_SNAPSHOT_BYTES: usize = 16 * 1024 * 1024;
+static SNAPSHOT_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 /// Maximum concurrent streams allowed on one `pack` subscription (`ADR-0014`).
 pub const PACK_MAX_CONCURRENT_STREAMS: u32 = 2;
@@ -296,6 +305,51 @@ impl MeteredLedger {
         let remaining = acct.balance_micros.saturating_sub(acct.reserved_micros);
         Ok((charge, remaining))
     }
+
+    /// Exports all tenant prepaid balances in USD micros for crash-safe persistence.
+    pub fn export_balances(&self) -> Result<BTreeMap<String, u64>, BillingError> {
+        let st = self
+            .inner
+            .lock()
+            .map_err(|_| BillingError::InternalLockPoisoned)?;
+        Ok(st
+            .accounts
+            .iter()
+            .map(|(k, v)| (k.clone(), v.balance_micros))
+            .collect())
+    }
+
+    /// Restores tenant prepaid balances from a persisted snapshot with zero in-flight reserve.
+    pub fn restore_balances(&self, balances: &BTreeMap<String, u64>) -> Result<(), BillingError> {
+        let mut st = self
+            .inner
+            .lock()
+            .map_err(|_| BillingError::InternalLockPoisoned)?;
+        for (tenant_id, balance_micros) in balances {
+            st.accounts.insert(
+                tenant_id.clone(),
+                MeteredAccount {
+                    balance_micros: *balance_micros,
+                    reserved_micros: 0,
+                },
+            );
+        }
+        Ok(())
+    }
+
+    /// Returns `(tenant_count, total_balance_micros, total_reserved_micros)` for gauges.
+    pub fn snapshot_stats(&self) -> (usize, u64, u64) {
+        let Ok(st) = self.inner.lock() else {
+            return (0, 0, 0);
+        };
+        let mut total_balance = 0u64;
+        let mut total_reserved = 0u64;
+        for acct in st.accounts.values() {
+            total_balance = total_balance.saturating_add(acct.balance_micros);
+            total_reserved = total_reserved.saturating_add(acct.reserved_micros);
+        }
+        (st.accounts.len(), total_balance, total_reserved)
+    }
 }
 
 /// Three-layer quota limits for a monthly `pack` subscription.
@@ -398,6 +452,71 @@ impl PackLedger {
         let tenant = st.tenants.entry(tenant_id.to_owned()).or_default();
         tenant.events.push((now_secs, weighted_micros));
         Ok(self.compute_status(tenant, now_secs))
+    }
+
+    /// Exports rolling 30-day usage events per tenant for crash-safe persistence.
+    pub fn export_events(
+        &self,
+        now_secs: i64,
+    ) -> Result<BTreeMap<String, Vec<(i64, u64)>>, BillingError> {
+        let st = self
+            .inner
+            .lock()
+            .map_err(|_| BillingError::InternalLockPoisoned)?;
+        let mut out = BTreeMap::new();
+        for (tenant_id, tenant) in &st.tenants {
+            let kept: Vec<(i64, u64)> = tenant
+                .events
+                .iter()
+                .copied()
+                .filter(|(ts, _)| now_secs.saturating_sub(*ts) < WINDOW_30D_SECS)
+                .collect();
+            if !kept.is_empty() {
+                out.insert(tenant_id.clone(), kept);
+            }
+        }
+        Ok(out)
+    }
+
+    /// Restores rolling 30-day usage events from a persisted snapshot with zero active streams.
+    pub fn restore_events(
+        &self,
+        events: &BTreeMap<String, Vec<(i64, u64)>>,
+        now_secs: i64,
+    ) -> Result<(), BillingError> {
+        let mut st = self
+            .inner
+            .lock()
+            .map_err(|_| BillingError::InternalLockPoisoned)?;
+        for (tenant_id, list) in events {
+            let kept: Vec<(i64, u64)> = list
+                .iter()
+                .copied()
+                .filter(|(ts, _)| now_secs.saturating_sub(*ts) < WINDOW_30D_SECS)
+                .collect();
+            if !kept.is_empty() {
+                st.tenants.insert(
+                    tenant_id.clone(),
+                    PackTenantState {
+                        events: kept,
+                        active_streams: 0,
+                    },
+                );
+            }
+        }
+        Ok(())
+    }
+
+    /// Returns `(tenant_count, total_active_streams)` for Prometheus gauges.
+    pub fn snapshot_stats(&self) -> (usize, u64) {
+        let Ok(st) = self.inner.lock() else {
+            return (0, 0);
+        };
+        let mut active = 0u64;
+        for tenant in st.tenants.values() {
+            active = active.saturating_add(u64::from(tenant.active_streams));
+        }
+        (st.tenants.len(), active)
     }
 
     fn evaluate_locked(
@@ -511,4 +630,137 @@ fn ratio_bps(used: u64, cap: u64) -> u16 {
         .saturating_mul(10_000)
         .div_ceil(u128::from(cap));
     u16::try_from(bps.min(10_000)).unwrap_or(10_000)
+}
+
+/// Crash-safe JSON snapshot storing `metered` balances and `pack` rolling usage events.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BillingLedgerSnapshot {
+    pub schema_version: u32,
+    pub metered_balances_micros: BTreeMap<String, u64>,
+    pub pack_events: BTreeMap<String, Vec<(i64, u64)>>,
+}
+
+/// Atomically persists `metered` balances and `pack` 30-day events to `path` (`0600` on Unix).
+pub fn save_billing_snapshot_atomic(
+    path: &Path,
+    metered: &MeteredLedger,
+    pack: &PackLedger,
+    now_secs: i64,
+) -> Result<(), String> {
+    if path.as_os_str().is_empty() {
+        return Err("billing snapshot path must not be empty".to_owned());
+    }
+    if let Ok(meta) = fs::symlink_metadata(path)
+        && (meta.file_type().is_symlink() || !meta.file_type().is_file())
+    {
+        return Err("billing snapshot target must not be a symlink or non-regular file".to_owned());
+    }
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    if parent.exists() {
+        let pmeta = fs::symlink_metadata(parent)
+            .map_err(|e| format!("cannot stat billing snapshot parent: {e}"))?;
+        if pmeta.file_type().is_symlink() || !pmeta.file_type().is_dir() {
+            return Err("billing snapshot parent must be a regular directory".to_owned());
+        }
+    } else {
+        fs::create_dir_all(parent)
+            .map_err(|e| format!("cannot create billing snapshot parent: {e}"))?;
+    }
+
+    let snapshot = BillingLedgerSnapshot {
+        schema_version: BILLING_SNAPSHOT_SCHEMA_VERSION,
+        metered_balances_micros: metered.export_balances().map_err(|e| e.to_string())?,
+        pack_events: pack.export_events(now_secs).map_err(|e| e.to_string())?,
+    };
+    let encoded = serde_json::to_vec_pretty(&snapshot)
+        .map_err(|e| format!("serialize billing snapshot: {e}"))?;
+    if encoded.len() > MAX_BILLING_SNAPSHOT_BYTES {
+        return Err(format!(
+            "billing snapshot size {} exceeds limit {MAX_BILLING_SNAPSHOT_BYTES}",
+            encoded.len()
+        ));
+    }
+
+    let seq = SNAPSHOT_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp = parent.join(format!(
+        ".srx-gateway-billing.tmp.{}.{seq}",
+        std::process::id()
+    ));
+    let mut opts = OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let write_res: Result<(), String> = (|| {
+        let mut f = opts
+            .open(&tmp)
+            .map_err(|e| format!("create temp billing snapshot: {e}"))?;
+        f.write_all(&encoded)
+            .map_err(|e| format!("write temp billing snapshot: {e}"))?;
+        f.sync_all()
+            .map_err(|e| format!("fsync temp billing snapshot: {e}"))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            f.set_permissions(fs::Permissions::from_mode(0o600))
+                .map_err(|e| format!("chmod temp billing snapshot: {e}"))?;
+        }
+        Ok(())
+    })();
+    if let Err(err) = write_res {
+        let _ = fs::remove_file(&tmp);
+        return Err(err);
+    }
+    if let Err(err) = fs::rename(&tmp, path) {
+        let _ = fs::remove_file(&tmp);
+        return Err(format!("rename billing snapshot: {err}"));
+    }
+    Ok(())
+}
+
+/// Loads a persisted [`BillingLedgerSnapshot`] from `path`, returning `Ok(None)` when absent.
+pub fn load_billing_snapshot(path: &Path) -> Result<Option<BillingLedgerSnapshot>, String> {
+    if path.as_os_str().is_empty() {
+        return Err("billing snapshot path must not be empty".to_owned());
+    }
+    let meta = match fs::symlink_metadata(path) {
+        Ok(m) => m,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(format!("cannot stat billing snapshot: {e}")),
+    };
+    if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+        return Err("billing snapshot must be a regular non-symlink file".to_owned());
+    }
+    if meta.len() > MAX_BILLING_SNAPSHOT_BYTES as u64 {
+        return Err(format!(
+            "billing snapshot size {} exceeds limit {MAX_BILLING_SNAPSHOT_BYTES}",
+            meta.len()
+        ));
+    }
+    let file = fs::File::open(path).map_err(|e| format!("cannot open billing snapshot: {e}"))?;
+    let mut buf = Vec::new();
+    file.take((MAX_BILLING_SNAPSHOT_BYTES as u64).saturating_add(1))
+        .read_to_end(&mut buf)
+        .map_err(|e| format!("cannot read billing snapshot: {e}"))?;
+    if buf.len() > MAX_BILLING_SNAPSHOT_BYTES {
+        return Err(format!(
+            "billing snapshot size {} exceeds limit {MAX_BILLING_SNAPSHOT_BYTES}",
+            buf.len()
+        ));
+    }
+    let snapshot: BillingLedgerSnapshot =
+        serde_json::from_slice(&buf).map_err(|e| format!("invalid billing snapshot JSON: {e}"))?;
+    if snapshot.schema_version != BILLING_SNAPSHOT_SCHEMA_VERSION {
+        return Err(format!(
+            "unsupported billing snapshot schema_version {} (expected {BILLING_SNAPSHOT_SCHEMA_VERSION})",
+            snapshot.schema_version
+        ));
+    }
+    Ok(Some(snapshot))
 }

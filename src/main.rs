@@ -92,7 +92,9 @@ async fn main() -> ExitCode {
                 None
             };
             println!("srx-gateway listening on {listen} key_id={key_id} pubkey={pubkey}");
-            let serve_res = serve_tcp_with_shutdown(listen, cfg_arc, shutdown_signal()).await;
+            let serve_res =
+                serve_tcp_with_shutdown(listen, Arc::clone(&cfg_arc), shutdown_signal()).await;
+            cfg_arc.persist_billing_snapshot();
             if let Some(handle) = canary_handle {
                 handle.abort();
             }

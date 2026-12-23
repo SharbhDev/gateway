@@ -5,12 +5,14 @@ use crate::attestation::{
 };
 use crate::billing::{
     BillingError, GatewayMode, MeteredLedger, PackLedger, PackWorkClass, QuotaBackpressureState,
-    QuotaWindowKind, StreamSlotGuard, estimate_worst_case_micros, weighted_pack_micros,
+    QuotaWindowKind, StreamSlotGuard, estimate_worst_case_micros, save_billing_snapshot_atomic,
+    weighted_pack_micros,
 };
 use crate::canary::{
     CanaryProbeRecord, CanaryProbeSpec, CanaryProbeVerdict, CanaryScheduleConfig,
     HostHealthRegistry, evaluate_canary_response, extract_assistant_content,
 };
+use crate::metrics::GatewayMetrics;
 use crate::privacy::{TenantRegistry, UpstreamKeyShards, derive_prompt_cache_key};
 use bytes::Bytes;
 use ed25519_dalek::SigningKey;
@@ -25,6 +27,7 @@ use hyper::{Method, Request, Response, StatusCode};
 use hyper_util::rt::TokioIo;
 use rustls::pki_types::ServerName;
 use std::net::SocketAddr;
+use std::path::PathBuf;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -49,8 +52,27 @@ pub struct GatewayConfig {
     pub metered: MeteredLedger,
     pub pack: PackLedger,
     pub health: HostHealthRegistry,
+    pub metrics: Arc<GatewayMetrics>,
+    pub billing_state_path: Option<PathBuf>,
     pub in_price_per_mtok_micros: u64,
     pub out_price_per_mtok_micros: u64,
+}
+
+impl GatewayConfig {
+    /// Atomically persists the billing snapshot when `billing_state_path` is configured.
+    pub fn persist_billing_snapshot(&self) {
+        let Some(ref path) = self.billing_state_path else {
+            return;
+        };
+        match save_billing_snapshot_atomic(path, &self.metered, &self.pack, now_utc_secs()) {
+            Ok(()) => self
+                .metrics
+                .inc(&self.metrics.billing_snapshots_saved_total),
+            Err(_) => self
+                .metrics
+                .inc(&self.metrics.billing_snapshots_failed_total),
+        }
+    }
 }
 
 type RespBody = BoxBody<Bytes, hyper::Error>;
@@ -110,11 +132,16 @@ impl BlindSseStreamBody {
         }
     }
 
-    fn settle_once(&mut self) {
+    fn settle_once(&mut self, disconnected: bool) {
         if self.settled {
             return;
         }
         self.settled = true;
+        if disconnected {
+            self.cfg
+                .metrics
+                .inc(&self.cfg.metrics.sse_disconnect_settlements_total);
+        }
         if !self.line_buf.is_empty() {
             self.process_sse_line();
         }
@@ -142,15 +169,27 @@ impl BlindSseStreamBody {
                     cached_in_cost,
                     PackWorkClass::CacheHit,
                 ));
-                let _ = self.cfg.metered.settle(&self.idem_key, metered_cost);
+                if let Ok((charged, _)) = self.cfg.metered.settle(&self.idem_key, metered_cost) {
+                    self.cfg
+                        .metrics
+                        .add(&self.cfg.metrics.metered_billed_micros_total, charged);
+                    self.cfg.persist_billing_snapshot();
+                }
             }
             GatewayMode::Pack => {
                 let weighted = weighted_pack_micros(cached_in_cost, PackWorkClass::CacheHit)
                     .saturating_add(weighted_pack_micros(uncached_and_out_cost, self.work_class));
-                let _ = self
+                if self
                     .cfg
                     .pack
-                    .record_usage(&self.tenant_id, weighted, now_utc_secs());
+                    .record_usage(&self.tenant_id, weighted, now_utc_secs())
+                    .is_ok()
+                {
+                    self.cfg
+                        .metrics
+                        .add(&self.cfg.metrics.pack_weighted_micros_total, weighted);
+                    self.cfg.persist_billing_snapshot();
+                }
             }
         }
     }
@@ -174,11 +213,11 @@ impl Body for BlindSseStreamBody {
                 Poll::Ready(Some(Ok(frame)))
             }
             Poll::Ready(None) => {
-                this.settle_once();
+                this.settle_once(false);
                 Poll::Ready(None)
             }
             Poll::Ready(Some(Err(err))) => {
-                this.settle_once();
+                this.settle_once(true);
                 Poll::Ready(Some(Err(err)))
             }
             Poll::Pending => Poll::Pending,
@@ -196,7 +235,7 @@ impl Body for BlindSseStreamBody {
 
 impl Drop for BlindSseStreamBody {
     fn drop(&mut self) {
-        self.settle_once();
+        self.settle_once(true);
     }
 }
 
@@ -389,10 +428,34 @@ async fn handle_request(
                 Response::new(Full::new(Bytes::new()).map_err(|n| match n {}).boxed())
             }));
     }
+    if path == "/metrics" {
+        if method != Method::GET {
+            return Ok(method_not_allowed("GET"));
+        }
+        let quarantined = cfg.health.is_quarantined(&cfg.upstream_provider);
+        let payload = cfg.metrics.render_prometheus(
+            &cfg.upstream_provider,
+            quarantined,
+            &cfg.metered,
+            &cfg.pack,
+        );
+        let body = Full::new(Bytes::from(payload))
+            .map_err(|never| match never {})
+            .boxed();
+        return Ok(Response::builder()
+            .status(StatusCode::OK)
+            .header(CONTENT_TYPE, "text/plain; version=0.0.4; charset=utf-8")
+            .header(CACHE_CONTROL, "no-store")
+            .body(body)
+            .unwrap_or_else(|_| {
+                Response::new(Full::new(Bytes::new()).map_err(|n| match n {}).boxed())
+            }));
+    }
     if path == "/v1/models" {
         if method != Method::GET {
             return Ok(method_not_allowed("GET"));
         }
+        cfg.metrics.inc(&cfg.metrics.requests_total);
         if req.headers().contains_key(COOKIE) {
             return Ok(json_error(
                 StatusCode::BAD_REQUEST,
@@ -400,6 +463,7 @@ async fn handle_request(
             ));
         }
         if cfg.health.is_quarantined(&cfg.upstream_provider) {
+            cfg.metrics.inc(&cfg.metrics.requests_upstream_errors_total);
             return Ok(json_error(
                 StatusCode::SERVICE_UNAVAILABLE,
                 "upstream provider quarantined by canary probe",
@@ -412,12 +476,14 @@ async fn handle_request(
             .and_then(|s| s.strip_prefix("Bearer "))
             .unwrap_or("");
         let Some(tenant) = cfg.tenants.authenticate(bearer).cloned() else {
+            cfg.metrics.inc(&cfg.metrics.requests_unauthorized_total);
             return Ok(json_error(
                 StatusCode::UNAUTHORIZED,
                 "invalid gateway API key",
             ));
         };
         let Some(upstream_key) = cfg.key_shards.key_for(tenant.risk_tier).map(str::to_owned) else {
+            cfg.metrics.inc(&cfg.metrics.requests_upstream_errors_total);
             return Ok(json_error(
                 StatusCode::SERVICE_UNAVAILABLE,
                 "upstream key shard unavailable",
@@ -453,9 +519,11 @@ async fn handle_request(
                     }));
             }
             Err(UpstreamPostError::BeforeResponse(msg)) => {
+                cfg.metrics.inc(&cfg.metrics.requests_upstream_errors_total);
                 return Ok(json_error(StatusCode::BAD_GATEWAY, &msg));
             }
             Err(UpstreamPostError::BodyInterrupted) => {
+                cfg.metrics.inc(&cfg.metrics.requests_upstream_errors_total);
                 return Ok(json_error(
                     StatusCode::BAD_GATEWAY,
                     "upstream stream interrupted",
@@ -469,6 +537,7 @@ async fn handle_request(
     if method != Method::POST {
         return Ok(method_not_allowed("POST"));
     }
+    cfg.metrics.inc(&cfg.metrics.requests_total);
     if req.headers().contains_key(COOKIE) {
         return Ok(json_error(
             StatusCode::BAD_REQUEST,
@@ -476,6 +545,7 @@ async fn handle_request(
         ));
     }
     if cfg.health.is_quarantined(&cfg.upstream_provider) {
+        cfg.metrics.inc(&cfg.metrics.requests_upstream_errors_total);
         return Ok(json_error(
             StatusCode::SERVICE_UNAVAILABLE,
             "upstream provider quarantined by canary probe",
@@ -489,12 +559,14 @@ async fn handle_request(
         .and_then(|s| s.strip_prefix("Bearer "))
         .unwrap_or("");
     let Some(tenant) = cfg.tenants.authenticate(bearer).cloned() else {
+        cfg.metrics.inc(&cfg.metrics.requests_unauthorized_total);
         return Ok(json_error(
             StatusCode::UNAUTHORIZED,
             "invalid gateway API key",
         ));
     };
     let Some(upstream_key) = cfg.key_shards.key_for(tenant.risk_tier).map(str::to_owned) else {
+        cfg.metrics.inc(&cfg.metrics.requests_upstream_errors_total);
         return Ok(json_error(
             StatusCode::SERVICE_UNAVAILABLE,
             "upstream key shard unavailable",
@@ -557,13 +629,17 @@ async fn handle_request(
             .metered
             .reserve(&tenant.tenant_id, &idem_key, worst_case)
         {
-            Ok(rem) => (
-                QuotaBackpressureState::Green,
-                QuotaWindowKind::Burst,
-                rem,
-                now.saturating_add(60),
-            ),
+            Ok(rem) => {
+                cfg.metrics.inc(&cfg.metrics.requests_metered_total);
+                (
+                    QuotaBackpressureState::Green,
+                    QuotaWindowKind::Burst,
+                    rem,
+                    now.saturating_add(60),
+                )
+            }
             Err(BillingError::InsufficientBalance { .. }) => {
+                cfg.metrics.inc(&cfg.metrics.requests_rate_limited_total);
                 return Ok(json_error(
                     StatusCode::PAYMENT_REQUIRED,
                     "insufficient prepaid credit",
@@ -587,6 +663,7 @@ async fn handle_request(
             .acquire_stream(&tenant.tenant_id, is_bulk_wave, now)
         {
             Ok((guard, status)) => {
+                cfg.metrics.inc(&cfg.metrics.requests_pack_total);
                 _pack_guard = Some(guard);
                 (
                     status.state,
@@ -596,18 +673,21 @@ async fn handle_request(
                 )
             }
             Err(BillingError::PackBulkWaveDenied) => {
+                cfg.metrics.inc(&cfg.metrics.requests_rate_limited_total);
                 return Ok(json_error(
                     StatusCode::FORBIDDEN,
                     "bulk fan-out denied on pack tier",
                 ));
             }
             Err(BillingError::PackStreamLimitExceeded { .. }) => {
+                cfg.metrics.inc(&cfg.metrics.requests_rate_limited_total);
                 return Ok(json_error(
                     StatusCode::TOO_MANY_REQUESTS,
                     "pack concurrent stream cap reached",
                 ));
             }
             Err(BillingError::PackQuotaExhausted { .. }) => {
+                cfg.metrics.inc(&cfg.metrics.requests_rate_limited_total);
                 return Ok(json_error(
                     StatusCode::TOO_MANY_REQUESTS,
                     "pack rolling quota exhausted",
@@ -634,16 +714,22 @@ async fn handle_request(
     {
         Ok(resp) => resp,
         Err(UpstreamPostError::BeforeResponse(msg)) => {
+            cfg.metrics.inc(&cfg.metrics.requests_upstream_errors_total);
             if tenant.mode == GatewayMode::Metered {
                 let _ = cfg.metered.settle(&idem_key, 0);
             }
             return Ok(json_error(StatusCode::BAD_GATEWAY, &msg));
         }
         Err(UpstreamPostError::BodyInterrupted) => {
+            cfg.metrics.inc(&cfg.metrics.requests_upstream_errors_total);
             if tenant.mode == GatewayMode::Metered {
                 let prefill_cost =
                     estimate_worst_case_micros(prefill_est, cfg.in_price_per_mtok_micros, 0, 0);
-                let _ = cfg.metered.settle(&idem_key, prefill_cost);
+                if let Ok((charged, _)) = cfg.metered.settle(&idem_key, prefill_cost) {
+                    cfg.metrics
+                        .add(&cfg.metrics.metered_billed_micros_total, charged);
+                    cfg.persist_billing_snapshot();
+                }
             }
             return Ok(json_error(
                 StatusCode::BAD_GATEWAY,
@@ -662,6 +748,7 @@ async fn handle_request(
         .to_ascii_lowercase()
         .starts_with("text/event-stream");
     if is_sse {
+        cfg.metrics.inc(&cfg.metrics.requests_sse_total);
         let prefill_cost =
             estimate_worst_case_micros(prefill_est, cfg.in_price_per_mtok_micros, 0, 0);
         let att_payload = RouteAttestationPayload {
@@ -715,10 +802,15 @@ async fn handle_request(
         Ok(collected) => collected.to_bytes(),
         Err(_) => {
             // Bill-on-disconnect: settle consumed prefill estimate even on interrupted body.
+            cfg.metrics.inc(&cfg.metrics.requests_upstream_errors_total);
             if tenant.mode == GatewayMode::Metered {
                 let prefill_cost =
                     estimate_worst_case_micros(prefill_est, cfg.in_price_per_mtok_micros, 0, 0);
-                let _ = cfg.metered.settle(&idem_key, prefill_cost);
+                if let Ok((charged, _)) = cfg.metered.settle(&idem_key, prefill_cost) {
+                    cfg.metrics
+                        .add(&cfg.metrics.metered_billed_micros_total, charged);
+                    cfg.persist_billing_snapshot();
+                }
             }
             return Ok(json_error(
                 StatusCode::BAD_GATEWAY,
@@ -752,6 +844,9 @@ async fn handle_request(
                 .metered
                 .settle(&idem_key, metered_cost)
                 .unwrap_or((0, 0));
+            cfg.metrics
+                .add(&cfg.metrics.metered_billed_micros_total, charged);
+            cfg.persist_billing_snapshot();
             quota_remaining = rem;
             (charged, quota_state, limit_kind, quota_reset_at)
         }
@@ -760,6 +855,9 @@ async fn handle_request(
                 .saturating_add(weighted_pack_micros(uncached_and_out_cost, work_class));
             let st = cfg.pack.record_usage(&tenant.tenant_id, weighted, now).ok();
             if let Some(s) = st {
+                cfg.metrics
+                    .add(&cfg.metrics.pack_weighted_micros_total, weighted);
+                cfg.persist_billing_snapshot();
                 quota_remaining = s.remaining_micros;
                 (weighted, s.state, s.limit_kind, s.reset_at_secs)
             } else {

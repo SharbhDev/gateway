@@ -7,5 +7,6 @@ pub mod attestation;
 pub mod billing;
 pub mod canary;
 pub mod config;
+pub mod metrics;
 pub mod privacy;
 pub mod server;
