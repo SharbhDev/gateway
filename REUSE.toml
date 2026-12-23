@@ -1,6 +1,16 @@
+# Explicit REUSE 3.3 licensing map for gateway (zero bare '**' catch-all).
 version = 1
+SPDX-PackageName = "sharbh-gateway"
+SPDX-PackageSupplier = "Sarvex Jatasra <sarvex.jatasra@gmail.com>"
+SPDX-PackageDownloadLocation = "https://github.com/SharbhDev/gateway"
 
 [[annotations]]
-path = ["Cargo.toml", "Cargo.lock", "VERSION", "deny.toml", "src/*.rs", "tests/*.rs", "README.md", "SECURITY.md", "NOTICE", "DCO", "TRADEMARKS.md", ".github/CODEOWNERS", ".github/workflows/ci.yml", ".srx/allowed_signers"]
-SPDX-FileCopyrightText = "2026 Sarvex Jatasra"
+path = [
+  "Cargo.toml", "Cargo.lock", "VERSION", "deny.toml", ".gitignore",
+  "src/**", "tests/**",
+  "README.md", "SECURITY.md", "NOTICE", "DCO", "TRADEMARKS.md", "LICENSE",
+  ".github/**", ".srx/**"
+]
+precedence = "override"
+SPDX-FileCopyrightText = "2026 Sarvex Jatasra <sarvex.jatasra@gmail.com>"
 SPDX-License-Identifier = "Apache-2.0"
