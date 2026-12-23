@@ -35,10 +35,47 @@ It provides two non-colliding billing modes:
 
 ## Quick Start (Self-Hosted)
 
-Run the gateway locally on loopback:
+Store no raw secrets inside the JSON config file.
+Resolve the Ed25519 signing seed from a `0600` file (`signing_key_path`) or env var (`signing_key_hex_env`).
+Resolve the HMAC secret, tenant tokens, and upstream key shards strictly from environment variables.
+
+```json
+{
+  "listen": "127.0.0.1:8787",
+  "upstream_base_url": "https://router.huggingface.co",
+  "upstream_provider": "hf-inference",
+  "signing_key_id": "gw-prod-1",
+  "signing_key_path": "/etc/srx-gateway/signing.key",
+  "hmac_secret_env": "SRX_GW_HMAC_SECRET",
+  "in_price_per_mtok_micros": 300000,
+  "out_price_per_mtok_micros": 1200000,
+  "upstream_shards": {
+    "vetted": "SRX_GW_UPSTREAM_VETTED",
+    "standard": "SRX_GW_UPSTREAM_STANDARD"
+  },
+  "tenants": [
+    {
+      "tenant_id": "team-core",
+      "key_sha256": "<64-char-lowercase-hex-sha256-of-srx_gw_token>",
+      "mode": "metered",
+      "risk_tier": "vetted",
+      "zdr_contract_id": "dpa-2026-01",
+      "initial_credit_micros": 5000000
+    }
+  ]
+}
+```
+
+Print the Ed25519 public key for pinning in Sharbh `UserGlobal` `trusted_gateway_keys`:
 
 ```text
-cargo run -- --listen 127.0.0.1:8787
+srx-gateway pubkey --config ./gateway.json
+```
+
+Start the self-hosted server:
+
+```text
+srx-gateway serve --config ./gateway.json
 ```
 
 Run the verification suite:

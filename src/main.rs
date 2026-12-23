@@ -3,90 +3,92 @@
 
 //! CLI entrypoint for `srx-gateway` (`SharbhDev/gateway`).
 
-use ed25519_dalek::SigningKey;
-use gateway::billing::{MeteredLedger, PackCaps, PackLedger};
-use gateway::canary::HostHealthRegistry;
-use gateway::privacy::{TenantRegistry, UpstreamKeyShards};
-use gateway::server::{GatewayConfig, serve_tcp};
-use std::net::SocketAddr;
+use gateway::config::{load_gateway_config, verifying_key_hex};
+use gateway::server::serve_tcp;
+use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::Arc;
-use zeroize::Zeroizing;
 
 fn print_help() {
     println!("srx-gateway {}", env!("CARGO_PKG_VERSION"));
-    println!("Usage: srx-gateway [--listen ADDR] [--upstream URL] [--provider NAME]");
-    println!("Default listen: 127.0.0.1:8787");
+    println!("Usage:");
+    println!("  srx-gateway serve --config <path>");
+    println!("  srx-gateway pubkey --config <path>");
+}
+
+fn parse_config_arg(args: &mut impl Iterator<Item = String>) -> Result<PathBuf, String> {
+    let mut config_path: Option<PathBuf> = None;
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "--config" => {
+                let raw = args
+                    .next()
+                    .ok_or_else(|| "--config requires a path".to_owned())?;
+                config_path = Some(PathBuf::from(raw));
+            }
+            other => return Err(format!("unknown argument '{other}'")),
+        }
+    }
+    config_path.ok_or_else(|| "--config is required".to_owned())
 }
 
 #[tokio::main]
 async fn main() -> ExitCode {
-    let mut listen: SocketAddr = match "127.0.0.1:8787".parse() {
-        Ok(a) => a,
-        Err(_) => return ExitCode::FAILURE,
-    };
-    let mut upstream = "https://router.huggingface.co".to_owned();
-    let mut provider = "hf-inference".to_owned();
-
     let mut args = std::env::args().skip(1);
-    while let Some(arg) = args.next() {
-        match arg.as_str() {
-            "--help" | "-h" => {
-                print_help();
-                return ExitCode::SUCCESS;
-            }
-            "--listen" => {
-                let Some(raw) = args.next() else {
-                    eprintln!("error: --listen requires an address");
+    let Some(cmd) = args.next() else {
+        print_help();
+        return ExitCode::SUCCESS;
+    };
+    match cmd.as_str() {
+        "--help" | "-h" => {
+            print_help();
+            ExitCode::SUCCESS
+        }
+        "serve" => {
+            let path = match parse_config_arg(&mut args) {
+                Ok(p) => p,
+                Err(e) => {
+                    eprintln!("error: {e}");
                     return ExitCode::FAILURE;
-                };
-                listen = match raw.parse() {
-                    Ok(a) => a,
-                    Err(e) => {
-                        eprintln!("error: invalid --listen address '{raw}': {e}");
-                        return ExitCode::FAILURE;
-                    }
-                };
-            }
-            "--upstream" => {
-                let Some(raw) = args.next() else {
-                    eprintln!("error: --upstream requires a URL");
+                }
+            };
+            let (listen, cfg) = match load_gateway_config(&path) {
+                Ok(pair) => pair,
+                Err(e) => {
+                    eprintln!("error: {e}");
                     return ExitCode::FAILURE;
-                };
-                upstream = raw;
-            }
-            "--provider" => {
-                let Some(raw) = args.next() else {
-                    eprintln!("error: --provider requires a name");
-                    return ExitCode::FAILURE;
-                };
-                provider = raw;
-            }
-            other => {
-                eprintln!("error: unknown argument '{other}'");
+                }
+            };
+            let key_id = cfg.signing_key_id.clone();
+            let pubkey = verifying_key_hex(&cfg);
+            println!("srx-gateway listening on {listen} key_id={key_id} pubkey={pubkey}");
+            if let Err(err) = serve_tcp(listen, Arc::new(cfg)).await {
+                eprintln!("error: {err}");
                 return ExitCode::FAILURE;
             }
+            ExitCode::SUCCESS
+        }
+        "pubkey" => {
+            let path = match parse_config_arg(&mut args) {
+                Ok(p) => p,
+                Err(e) => {
+                    eprintln!("error: {e}");
+                    return ExitCode::FAILURE;
+                }
+            };
+            let (_, cfg) = match load_gateway_config(&path) {
+                Ok(pair) => pair,
+                Err(e) => {
+                    eprintln!("error: {e}");
+                    return ExitCode::FAILURE;
+                }
+            };
+            println!("{} {}", cfg.signing_key_id, verifying_key_hex(&cfg));
+            ExitCode::SUCCESS
+        }
+        other => {
+            eprintln!("error: unknown command '{other}'");
+            ExitCode::FAILURE
         }
     }
-
-    let cfg = Arc::new(GatewayConfig {
-        upstream_base_url: upstream,
-        upstream_provider: provider,
-        signing_key_id: "gw-ephemeral-1".to_owned(),
-        signing_key: SigningKey::from_bytes(&[0x42u8; 32]),
-        hmac_secret: Zeroizing::new(b"replace-via-env-in-production".to_vec()),
-        tenants: TenantRegistry::new(),
-        key_shards: UpstreamKeyShards::new(),
-        metered: MeteredLedger::new(),
-        pack: PackLedger::new(PackCaps::default()),
-        health: HostHealthRegistry::new(),
-        in_price_per_mtok_micros: 300_000,
-        out_price_per_mtok_micros: 1_200_000,
-    });
-
-    if let Err(err) = serve_tcp(listen, cfg).await {
-        eprintln!("error: {err}");
-        return ExitCode::FAILURE;
-    }
-    ExitCode::SUCCESS
 }

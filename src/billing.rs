@@ -299,7 +299,8 @@ impl MeteredLedger {
 }
 
 /// Three-layer quota limits for a monthly `pack` subscription.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
 pub struct PackCaps {
     pub burst_micros: u64,
     pub rolling_5h_micros: u64,

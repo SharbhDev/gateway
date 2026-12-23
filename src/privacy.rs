@@ -2,6 +2,7 @@
 
 use crate::billing::GatewayMode;
 use hmac::{Hmac, Mac};
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use subtle::ConstantTimeEq;
@@ -10,7 +11,8 @@ use zeroize::Zeroizing;
 type HmacSha256 = Hmac<Sha256>;
 
 /// Risk tier determining which isolated upstream API key shard serves a tenant.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum RiskTier {
     Vetted,
     Standard,
@@ -49,9 +51,21 @@ impl TenantRegistry {
         zdr_contract_id: &str,
     ) {
         let hash: [u8; 32] = Sha256::digest(raw_api_key.as_bytes()).into();
+        self.register_key_sha256(tenant_id, hash, mode, risk_tier, zdr_contract_id);
+    }
+
+    /// Registers a tenant using a precomputed SHA-256 digest of its `srx_gw_*` bearer token.
+    pub fn register_key_sha256(
+        &mut self,
+        tenant_id: &str,
+        key_sha256: [u8; 32],
+        mode: GatewayMode,
+        risk_tier: RiskTier,
+        zdr_contract_id: &str,
+    ) {
         self.tenants.push(TenantRecord {
             tenant_id: tenant_id.to_owned(),
-            key_sha256: hash,
+            key_sha256,
             mode,
             risk_tier,
             zdr_contract_id: zdr_contract_id.to_owned(),

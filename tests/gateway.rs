@@ -10,6 +10,7 @@ use gateway::billing::{
 use gateway::canary::{
     CanaryProbeSpec, CanaryProbeVerdict, HostHealthRegistry, evaluate_canary_response,
 };
+use gateway::config::{GatewayConfigError, load_gateway_config_with_env, verifying_key_hex};
 use gateway::privacy::{RiskTier, TenantRegistry, UpstreamKeyShards, derive_prompt_cache_key};
 use gateway::server::{GatewayConfig, serve_on_listener};
 use sha2::{Digest, Sha256};
@@ -290,4 +291,170 @@ async fn live_gateway_injects_sharded_key_cache_key_and_emits_signed_headers() {
             .unwrap_or_else(|e| panic!("verify att: {e}"));
     assert_eq!(verified.payload.upstream_provider, "together");
     assert_eq!(verified.payload.zdr_contract_id, "dpa-vetted-2026");
+}
+
+#[tokio::test]
+async fn self_host_config_loader_enforces_secrets_permissions_and_serves_live() {
+    let dir = std::env::temp_dir().join(format!("srx_gw_cfg_test_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap_or_else(|e| panic!("mkdir: {e}"));
+
+    let seed_hex = "11".repeat(32);
+    let key_path = dir.join("signing.key");
+    std::fs::write(&key_path, format!("{seed_hex}\n")).unwrap_or_else(|e| panic!("write key: {e}"));
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&key_path, std::fs::Permissions::from_mode(0o644))
+            .unwrap_or_else(|e| panic!("chmod 644: {e}"));
+    }
+
+    let metered_token = "srx_gw_cfg_metered_001";
+    let metered_sha: String = Sha256::digest(metered_token.as_bytes())
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    let cfg_path = dir.join("gateway.json");
+    let cfg_json = format!(
+        r#"{{
+  "listen": "127.0.0.1:0",
+  "upstream_base_url": "http://127.0.0.1:1",
+  "upstream_provider": "together",
+  "signing_key_id": "gw-cfg-1",
+  "signing_key_path": "{}",
+  "hmac_secret_env": "TEST_HMAC",
+  "in_price_per_mtok_micros": 100000,
+  "out_price_per_mtok_micros": 200000,
+  "upstream_shards": {{
+    "vetted": "TEST_UP_VETTED",
+    "standard": "TEST_UP_STANDARD"
+  }},
+  "tenants": [
+    {{
+      "tenant_id": "t-metered",
+      "key_sha256": "{metered_sha}",
+      "mode": "metered",
+      "risk_tier": "vetted",
+      "zdr_contract_id": "dpa-1",
+      "initial_credit_micros": 500000
+    }},
+    {{
+      "tenant_id": "t-pack",
+      "token_env": "TEST_PACK_TOKEN",
+      "mode": "pack",
+      "risk_tier": "standard",
+      "zdr_contract_id": "dpa-2"
+    }}
+  ]
+}}"#,
+        key_path.display()
+    );
+    std::fs::write(&cfg_path, &cfg_json).unwrap_or_else(|e| panic!("write cfg: {e}"));
+
+    let env_ok = |k: &str| match k {
+        "TEST_HMAC" => Some("super-secret-hmac-value-123456".to_owned()),
+        "TEST_UP_VETTED" => Some("up_vetted_secret".to_owned()),
+        "TEST_UP_STANDARD" => Some("up_standard_secret".to_owned()),
+        "TEST_PACK_TOKEN" => Some("srx_gw_cfg_pack_002".to_owned()),
+        _ => None,
+    };
+
+    // Unsafe 0o644 key permissions must fail closed on Unix.
+    #[cfg(unix)]
+    assert!(matches!(
+        load_gateway_config_with_env(&cfg_path, env_ok),
+        Err(GatewayConfigError::UnsafeKeyFilePermissions { .. })
+    ));
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&key_path, std::fs::Permissions::from_mode(0o600))
+            .unwrap_or_else(|e| panic!("chmod 600: {e}"));
+    }
+
+    // Missing HMAC env must fail closed.
+    assert!(matches!(
+        load_gateway_config_with_env(&cfg_path, |_| None),
+        Err(GatewayConfigError::MissingSecretEnv { name }) if name == "TEST_HMAC"
+    ));
+
+    // Missing upstream shard env must fail closed.
+    assert!(matches!(
+        load_gateway_config_with_env(&cfg_path, |k| match k {
+            "TEST_HMAC" => Some("super-secret-hmac-value-123456".to_owned()),
+            _ => None,
+        }),
+        Err(GatewayConfigError::MissingSecretEnv { name }) if name == "TEST_UP_STANDARD" || name == "TEST_UP_VETTED"
+    ));
+
+    // Duplicate tenant_id must fail closed.
+    let dup_path = dir.join("dup.json");
+    let dup_json = cfg_json.replace("\"t-pack\"", "\"t-metered\"");
+    std::fs::write(&dup_path, dup_json).unwrap_or_else(|e| panic!("write dup: {e}"));
+    assert!(matches!(
+        load_gateway_config_with_env(&dup_path, env_ok),
+        Err(GatewayConfigError::DuplicateTenant { .. })
+    ));
+
+    // Valid config loads and serves an authenticated request against a mock upstream.
+    let up_listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .unwrap_or_else(|e| panic!("bind up: {e}"));
+    let up_addr = up_listener
+        .local_addr()
+        .unwrap_or_else(|e| panic!("addr: {e}"));
+    tokio::spawn(async move {
+        if let Ok((mut sock, _)) = up_listener.accept().await {
+            let mut buf = vec![0u8; 4096];
+            let _ = sock.read(&mut buf).await;
+            let body = r#"{"id":"ok","choices":[{"message":{"content":"hi"}}]}"#;
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = sock.write_all(resp.as_bytes()).await;
+        }
+    });
+
+    let live_json = cfg_json.replace("http://127.0.0.1:1", &format!("http://{up_addr}"));
+    std::fs::write(&cfg_path, live_json).unwrap_or_else(|e| panic!("write live cfg: {e}"));
+    let (_listen, cfg) =
+        load_gateway_config_with_env(&cfg_path, env_ok).unwrap_or_else(|e| panic!("load ok: {e}"));
+    let expected_sk = SigningKey::from_bytes(&[0x11u8; 32]);
+    assert_eq!(verifying_key_hex(&cfg), key_hex(&expected_sk));
+    assert_eq!(
+        cfg.metered
+            .available_micros("t-metered")
+            .unwrap_or_else(|e| panic!("{e}")),
+        500_000
+    );
+
+    let gw_listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .unwrap_or_else(|e| panic!("bind gw: {e}"));
+    let gw_addr = gw_listener
+        .local_addr()
+        .unwrap_or_else(|e| panic!("gw addr: {e}"));
+    tokio::spawn(async move {
+        let _ = serve_on_listener(gw_listener, Arc::new(cfg)).await;
+    });
+
+    let mut client = tokio::net::TcpStream::connect(gw_addr)
+        .await
+        .unwrap_or_else(|e| panic!("connect gw: {e}"));
+    let req_body = r#"{"model":"deepseek-ai/DeepSeek-V3","max_tokens":16,"messages":[{"role":"user","content":"ping"}]}"#;
+    let raw_req = format!(
+        "POST /v1/chat/completions HTTP/1.1\r\nHost: {gw_addr}\r\nAuthorization: Bearer {metered_token}\r\nIdempotency-Key: cfg-idem-1\r\nX-Request-Id: req_cfg_1\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{req_body}",
+        req_body.len()
+    );
+    client
+        .write_all(raw_req.as_bytes())
+        .await
+        .unwrap_or_else(|e| panic!("write req: {e}"));
+    let mut raw_resp = String::new();
+    let _ = client.read_to_string(&mut raw_resp).await;
+    assert!(raw_resp.to_ascii_lowercase().starts_with("http/1.1 200 ok"));
+
+    let _ = std::fs::remove_dir_all(&dir);
 }

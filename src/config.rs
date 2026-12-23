@@ -1,0 +1,336 @@
+//! Fail-closed self-host JSON configuration loader and secret-env resolver for `srx-gateway`.
+
+use crate::billing::{GatewayMode, MeteredLedger, PackCaps, PackLedger};
+use crate::canary::HostHealthRegistry;
+use crate::privacy::{RiskTier, TenantRegistry, UpstreamKeyShards};
+use crate::server::GatewayConfig;
+use ed25519_dalek::SigningKey;
+use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs;
+use std::net::SocketAddr;
+use std::path::Path;
+use thiserror::Error;
+use zeroize::Zeroizing;
+
+const MIN_HMAC_SECRET_BYTES: usize = 16;
+
+/// Errors emitted while validating a self-hosted `srx-gateway` configuration file.
+#[derive(Debug, Error)]
+#[non_exhaustive]
+pub enum GatewayConfigError {
+    #[error("I/O error on '{path}': {detail}")]
+    Io { path: String, detail: String },
+    #[error("invalid JSON config: {detail}")]
+    Parse { detail: String },
+    #[error("signing key file '{path}' has unsafe permissions {mode:#o}; require 0600 or stricter")]
+    UnsafeKeyFilePermissions { path: String, mode: u32 },
+    #[error("symlink rejected for '{path}'")]
+    SymlinkRejected { path: String },
+    #[error("invalid 64-character hex seed for '{field}'")]
+    InvalidHexSeed { field: &'static str },
+    #[error("missing secret environment variable '{name}'")]
+    MissingSecretEnv { name: String },
+    #[error("secret '{field}' must be at least {min_bytes} bytes")]
+    EmptySecret { field: String, min_bytes: usize },
+    #[error("duplicate tenant_id '{tenant_id}'")]
+    DuplicateTenant { tenant_id: String },
+    #[error("invalid tenant entry for '{tenant_id}': {detail}")]
+    InvalidTenantToken { tenant_id: String, detail: String },
+    #[error("missing upstream API key shard for risk tier '{tier:?}'")]
+    MissingUpstreamShard { tier: RiskTier },
+    #[error("invalid listen address '{raw}': {detail}")]
+    InvalidListenAddr { raw: String, detail: String },
+    #[error("config error: {detail}")]
+    InvalidConfig { detail: String },
+}
+
+/// On-disk JSON configuration for a self-hosted `srx-gateway` instance.
+/// Contains zero raw secrets; signing keys and API keys resolve from restricted files or env vars.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GatewayFileConfig {
+    pub listen: String,
+    pub upstream_base_url: String,
+    pub upstream_provider: String,
+    pub signing_key_id: String,
+    #[serde(default)]
+    pub signing_key_path: Option<String>,
+    #[serde(default)]
+    pub signing_key_hex_env: Option<String>,
+    pub hmac_secret_env: String,
+    pub in_price_per_mtok_micros: u64,
+    pub out_price_per_mtok_micros: u64,
+    #[serde(default)]
+    pub pack_caps: PackCaps,
+    pub tenants: Vec<TenantFileEntry>,
+    pub upstream_shards: BTreeMap<RiskTier, String>,
+}
+
+/// One tenant entry in [`GatewayFileConfig`]. Set strictly one of `key_sha256` or `token_env`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TenantFileEntry {
+    pub tenant_id: String,
+    #[serde(default)]
+    pub key_sha256: Option<String>,
+    #[serde(default)]
+    pub token_env: Option<String>,
+    pub mode: GatewayMode,
+    pub risk_tier: RiskTier,
+    pub zdr_contract_id: String,
+    #[serde(default)]
+    pub initial_credit_micros: u64,
+}
+
+fn check_no_symlink(path: &Path) -> Result<fs::Metadata, GatewayConfigError> {
+    let meta = fs::symlink_metadata(path).map_err(|e| GatewayConfigError::Io {
+        path: path.display().to_string(),
+        detail: e.to_string(),
+    })?;
+    if meta.file_type().is_symlink() {
+        return Err(GatewayConfigError::SymlinkRejected {
+            path: path.display().to_string(),
+        });
+    }
+    Ok(meta)
+}
+
+fn hex_nibble(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        _ => None,
+    }
+}
+
+fn decode_hex_32(raw: &str, field: &'static str) -> Result<[u8; 32], GatewayConfigError> {
+    if raw.len() != 64 {
+        return Err(GatewayConfigError::InvalidHexSeed { field });
+    }
+    let bytes = raw.as_bytes();
+    let mut out = [0u8; 32];
+    for (i, slot) in out.iter_mut().enumerate() {
+        let hi = hex_nibble(bytes[i * 2]).ok_or(GatewayConfigError::InvalidHexSeed { field })?;
+        let lo =
+            hex_nibble(bytes[i * 2 + 1]).ok_or(GatewayConfigError::InvalidHexSeed { field })?;
+        *slot = (hi << 4) | lo;
+    }
+    Ok(out)
+}
+
+fn load_signing_key<F>(
+    file_cfg: &GatewayFileConfig,
+    env_lookup: &F,
+) -> Result<SigningKey, GatewayConfigError>
+where
+    F: Fn(&str) -> Option<String>,
+{
+    let seed_bytes = match (
+        file_cfg.signing_key_path.as_deref(),
+        file_cfg.signing_key_hex_env.as_deref(),
+    ) {
+        (Some(key_path), None) => {
+            let p = Path::new(key_path);
+            let meta = check_no_symlink(p)?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let mode = meta.permissions().mode() & 0o777;
+                if (mode & 0o077) != 0 {
+                    return Err(GatewayConfigError::UnsafeKeyFilePermissions {
+                        path: key_path.to_owned(),
+                        mode,
+                    });
+                }
+            }
+            #[cfg(not(unix))]
+            let _ = meta;
+            let raw =
+                Zeroizing::new(fs::read_to_string(p).map_err(|e| GatewayConfigError::Io {
+                    path: key_path.to_owned(),
+                    detail: e.to_string(),
+                })?);
+            let trimmed = raw.trim();
+            Zeroizing::new(decode_hex_32(trimmed, "signing_key_path")?)
+        }
+        (None, Some(env_name)) => {
+            let raw = Zeroizing::new(env_lookup(env_name).ok_or_else(|| {
+                GatewayConfigError::MissingSecretEnv {
+                    name: env_name.to_owned(),
+                }
+            })?);
+            let trimmed = raw.trim();
+            Zeroizing::new(decode_hex_32(trimmed, "signing_key_hex_env")?)
+        }
+        _ => {
+            return Err(GatewayConfigError::InvalidConfig {
+                detail: "set strictly one of signing_key_path or signing_key_hex_env".to_owned(),
+            });
+        }
+    };
+    Ok(SigningKey::from_bytes(&seed_bytes))
+}
+
+/// Loads a self-hosted [`GatewayConfig`] using `env_lookup` for secret environment variables.
+pub fn load_gateway_config_with_env<F>(
+    path: &Path,
+    env_lookup: F,
+) -> Result<(SocketAddr, GatewayConfig), GatewayConfigError>
+where
+    F: Fn(&str) -> Option<String>,
+{
+    let _ = check_no_symlink(path)?;
+    let raw = fs::read_to_string(path).map_err(|e| GatewayConfigError::Io {
+        path: path.display().to_string(),
+        detail: e.to_string(),
+    })?;
+    let file_cfg: GatewayFileConfig =
+        serde_json::from_str(&raw).map_err(|e| GatewayConfigError::Parse {
+            detail: e.to_string(),
+        })?;
+
+    if file_cfg.signing_key_id.trim().is_empty() {
+        return Err(GatewayConfigError::InvalidConfig {
+            detail: "signing_key_id must not be empty".to_owned(),
+        });
+    }
+    let listen: SocketAddr =
+        file_cfg
+            .listen
+            .parse()
+            .map_err(|e| GatewayConfigError::InvalidListenAddr {
+                raw: file_cfg.listen.clone(),
+                detail: format!("{e}"),
+            })?;
+
+    let signing_key = load_signing_key(&file_cfg, &env_lookup)?;
+
+    let hmac_raw = env_lookup(&file_cfg.hmac_secret_env).ok_or_else(|| {
+        GatewayConfigError::MissingSecretEnv {
+            name: file_cfg.hmac_secret_env.clone(),
+        }
+    })?;
+    let hmac_secret = Zeroizing::new(hmac_raw.into_bytes());
+    if hmac_secret.len() < MIN_HMAC_SECRET_BYTES {
+        return Err(GatewayConfigError::EmptySecret {
+            field: file_cfg.hmac_secret_env.clone(),
+            min_bytes: MIN_HMAC_SECRET_BYTES,
+        });
+    }
+
+    let mut key_shards = UpstreamKeyShards::new();
+    for (tier, env_name) in &file_cfg.upstream_shards {
+        let val = Zeroizing::new(env_lookup(env_name).ok_or_else(|| {
+            GatewayConfigError::MissingSecretEnv {
+                name: env_name.clone(),
+            }
+        })?);
+        if val.trim().is_empty() {
+            return Err(GatewayConfigError::EmptySecret {
+                field: env_name.clone(),
+                min_bytes: 1,
+            });
+        }
+        key_shards.insert(*tier, val.trim().to_owned());
+    }
+
+    let mut tenants = TenantRegistry::new();
+    let metered = MeteredLedger::new();
+    let mut seen_ids = BTreeSet::new();
+    for entry in &file_cfg.tenants {
+        if entry.tenant_id.trim().is_empty() {
+            return Err(GatewayConfigError::InvalidTenantToken {
+                tenant_id: entry.tenant_id.clone(),
+                detail: "tenant_id must not be empty".to_owned(),
+            });
+        }
+        if !seen_ids.insert(entry.tenant_id.as_str()) {
+            return Err(GatewayConfigError::DuplicateTenant {
+                tenant_id: entry.tenant_id.clone(),
+            });
+        }
+        if key_shards.key_for(entry.risk_tier).is_none() {
+            return Err(GatewayConfigError::MissingUpstreamShard {
+                tier: entry.risk_tier,
+            });
+        }
+        match (entry.key_sha256.as_deref(), entry.token_env.as_deref()) {
+            (Some(hex_digest), None) => {
+                let digest = decode_hex_32(hex_digest, "key_sha256")?;
+                tenants.register_key_sha256(
+                    &entry.tenant_id,
+                    digest,
+                    entry.mode,
+                    entry.risk_tier,
+                    &entry.zdr_contract_id,
+                );
+            }
+            (None, Some(env_name)) => {
+                let token = Zeroizing::new(env_lookup(env_name).ok_or_else(|| {
+                    GatewayConfigError::MissingSecretEnv {
+                        name: env_name.to_owned(),
+                    }
+                })?);
+                let trimmed = token.trim();
+                if !trimmed.starts_with("srx_gw_") || trimmed.len() < 12 {
+                    return Err(GatewayConfigError::InvalidTenantToken {
+                        tenant_id: entry.tenant_id.clone(),
+                        detail: "token must start with 'srx_gw_' and be >= 12 bytes".to_owned(),
+                    });
+                }
+                tenants.register_key(
+                    &entry.tenant_id,
+                    trimmed,
+                    entry.mode,
+                    entry.risk_tier,
+                    &entry.zdr_contract_id,
+                );
+            }
+            _ => {
+                return Err(GatewayConfigError::InvalidTenantToken {
+                    tenant_id: entry.tenant_id.clone(),
+                    detail: "set strictly one of key_sha256 or token_env".to_owned(),
+                });
+            }
+        }
+        if entry.mode == GatewayMode::Metered && entry.initial_credit_micros > 0 {
+            metered
+                .credit(&entry.tenant_id, entry.initial_credit_micros)
+                .map_err(|e| GatewayConfigError::InvalidConfig {
+                    detail: e.to_string(),
+                })?;
+        }
+    }
+
+    let cfg = GatewayConfig {
+        upstream_base_url: file_cfg.upstream_base_url,
+        upstream_provider: file_cfg.upstream_provider,
+        signing_key_id: file_cfg.signing_key_id,
+        signing_key,
+        hmac_secret,
+        tenants,
+        key_shards,
+        metered,
+        pack: PackLedger::new(file_cfg.pack_caps),
+        health: HostHealthRegistry::new(),
+        in_price_per_mtok_micros: file_cfg.in_price_per_mtok_micros,
+        out_price_per_mtok_micros: file_cfg.out_price_per_mtok_micros,
+    };
+    Ok((listen, cfg))
+}
+
+/// Loads a self-hosted [`GatewayConfig`] reading secrets from the process environment.
+pub fn load_gateway_config(path: &Path) -> Result<(SocketAddr, GatewayConfig), GatewayConfigError> {
+    load_gateway_config_with_env(path, |k| std::env::var(k).ok())
+}
+
+/// Returns the 64-character lowercase hex Ed25519 verifying key for pinning in Sharbh.
+pub fn verifying_key_hex(cfg: &GatewayConfig) -> String {
+    cfg.signing_key
+        .verifying_key()
+        .to_bytes()
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
+}
