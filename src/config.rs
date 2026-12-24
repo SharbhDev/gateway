@@ -20,12 +20,67 @@ use std::io::{Read, Write};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 use thiserror::Error;
 use zeroize::Zeroizing;
 
 const MIN_HMAC_SECRET_BYTES: usize = 16;
 const MAX_TLS_PEM_BYTES: usize = 256 * 1024;
+const MAX_CONFIG_FILE_BYTES: usize = 1024 * 1024;
+const MAX_SIGNING_KEY_FILE_BYTES: usize = 4 * 1024;
+static SECRET_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+#[cfg(any(
+    target_os = "macos",
+    target_os = "freebsd",
+    target_os = "openbsd",
+    target_os = "netbsd",
+    target_os = "dragonfly"
+))]
+const UNIX_O_NOFOLLOW: i32 = 0x0100;
+#[cfg(all(target_os = "linux", any(target_arch = "aarch64", target_arch = "arm")))]
+const UNIX_O_NOFOLLOW: i32 = 0o100000;
+#[cfg(all(
+    target_os = "linux",
+    not(any(target_arch = "aarch64", target_arch = "arm"))
+))]
+const UNIX_O_NOFOLLOW: i32 = 0o400000;
+#[cfg(all(
+    unix,
+    not(any(
+        target_os = "macos",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
+        target_os = "dragonfly",
+        target_os = "linux"
+    ))
+))]
+const UNIX_O_NOFOLLOW: i32 = 0;
+
+#[cfg(any(
+    target_os = "macos",
+    target_os = "freebsd",
+    target_os = "openbsd",
+    target_os = "netbsd",
+    target_os = "dragonfly"
+))]
+const UNIX_O_NONBLOCK: i32 = 0x0004;
+#[cfg(target_os = "linux")]
+const UNIX_O_NONBLOCK: i32 = 0o4000;
+#[cfg(all(
+    unix,
+    not(any(
+        target_os = "macos",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
+        target_os = "dragonfly",
+        target_os = "linux"
+    ))
+))]
+const UNIX_O_NONBLOCK: i32 = 0;
 
 /// Errors emitted while validating a self-hosted `srx-gateway` configuration file.
 #[derive(Debug, Error)]
@@ -178,25 +233,17 @@ where
     ) {
         (Some(key_path), None) => {
             let p = Path::new(key_path);
-            let meta = check_no_symlink(p)?;
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                let mode = meta.permissions().mode() & 0o777;
-                if (mode & 0o077) != 0 {
-                    return Err(GatewayConfigError::UnsafeKeyFilePermissions {
-                        path: key_path.to_owned(),
-                        mode,
-                    });
-                }
-            }
-            #[cfg(not(unix))]
-            let _ = meta;
-            let raw =
-                Zeroizing::new(fs::read_to_string(p).map_err(|e| GatewayConfigError::Io {
+            let bytes = Zeroizing::new(read_regular_file_capped(
+                p,
+                MAX_SIGNING_KEY_FILE_BYTES,
+                true,
+            )?);
+            let raw = Zeroizing::new(String::from_utf8(bytes.to_vec()).map_err(|e| {
+                GatewayConfigError::Io {
                     path: key_path.to_owned(),
-                    detail: e.to_string(),
-                })?);
+                    detail: format!("invalid UTF-8 signing key file: {e}"),
+                }
+            })?);
             let trimmed = raw.trim();
             Zeroizing::new(decode_hex_32(trimmed, "signing_key_path")?)
         }
@@ -218,22 +265,20 @@ where
     Ok(SigningKey::from_bytes(&seed_bytes))
 }
 
-fn read_bounded_pem(
+fn read_regular_file_capped(
     path: &Path,
+    max_bytes: usize,
     enforce_private_mode: bool,
 ) -> Result<Vec<u8>, GatewayConfigError> {
     let meta = check_no_symlink(path)?;
     if !meta.file_type().is_file() {
         return Err(GatewayConfigError::InvalidConfig {
-            detail: format!("TLS PEM path '{}' must be a regular file", path.display()),
+            detail: format!("path '{}' must be a regular file", path.display()),
         });
     }
-    if meta.len() > MAX_TLS_PEM_BYTES as u64 {
+    if meta.len() > max_bytes as u64 {
         return Err(GatewayConfigError::InvalidConfig {
-            detail: format!(
-                "TLS PEM file '{}' exceeds {MAX_TLS_PEM_BYTES} byte limit",
-                path.display()
-            ),
+            detail: format!("file '{}' exceeds {max_bytes} byte limit", path.display()),
         });
     }
     #[cfg(unix)]
@@ -249,26 +294,70 @@ fn read_bounded_pem(
     }
     #[cfg(not(unix))]
     let _ = enforce_private_mode;
-    let file = fs::File::open(path).map_err(|e| GatewayConfigError::Io {
+    let mut opts = OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(UNIX_O_NOFOLLOW | UNIX_O_NONBLOCK);
+    }
+    let file = opts.open(path).map_err(|e| GatewayConfigError::Io {
         path: path.display().to_string(),
         detail: e.to_string(),
     })?;
+    let opened_meta = file.metadata().map_err(|e| GatewayConfigError::Io {
+        path: path.display().to_string(),
+        detail: e.to_string(),
+    })?;
+    if !opened_meta.file_type().is_file() {
+        return Err(GatewayConfigError::InvalidConfig {
+            detail: format!("path '{}' must be a regular file", path.display()),
+        });
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        if (opened_meta.dev(), opened_meta.ino()) != (meta.dev(), meta.ino()) {
+            return Err(GatewayConfigError::Io {
+                path: path.display().to_string(),
+                detail: "file changed between stat and open".to_owned(),
+            });
+        }
+        if enforce_private_mode {
+            let mode = opened_meta.permissions().mode() & 0o777;
+            if (mode & 0o077) != 0 {
+                return Err(GatewayConfigError::UnsafeKeyFilePermissions {
+                    path: path.display().to_string(),
+                    mode,
+                });
+            }
+        }
+    }
+    if opened_meta.len() > max_bytes as u64 {
+        return Err(GatewayConfigError::InvalidConfig {
+            detail: format!("file '{}' exceeds {max_bytes} byte limit", path.display()),
+        });
+    }
     let mut buf = Vec::new();
-    file.take((MAX_TLS_PEM_BYTES as u64).saturating_add(1))
+    file.take((max_bytes as u64).saturating_add(1))
         .read_to_end(&mut buf)
         .map_err(|e| GatewayConfigError::Io {
             path: path.display().to_string(),
             detail: e.to_string(),
         })?;
-    if buf.len() > MAX_TLS_PEM_BYTES {
+    if buf.len() > max_bytes {
         return Err(GatewayConfigError::InvalidConfig {
-            detail: format!(
-                "TLS PEM file '{}' exceeds {MAX_TLS_PEM_BYTES} byte limit",
-                path.display()
-            ),
+            detail: format!("file '{}' exceeds {max_bytes} byte limit", path.display()),
         });
     }
     Ok(buf)
+}
+
+fn read_bounded_pem(
+    path: &Path,
+    enforce_private_mode: bool,
+) -> Result<Vec<u8>, GatewayConfigError> {
+    read_regular_file_capped(path, MAX_TLS_PEM_BYTES, enforce_private_mode)
 }
 
 /// Loads a fail-closed `rustls` TLS server config from PEM certificate chain and `0600` private key.
@@ -321,10 +410,9 @@ pub fn load_gateway_runtime_with_env<F>(
 where
     F: Fn(&str) -> Option<String>,
 {
-    let _ = check_no_symlink(path)?;
-    let raw = fs::read_to_string(path).map_err(|e| GatewayConfigError::Io {
-        path: path.display().to_string(),
-        detail: e.to_string(),
+    let raw_bytes = read_regular_file_capped(path, MAX_CONFIG_FILE_BYTES, false)?;
+    let raw = String::from_utf8(raw_bytes).map_err(|e| GatewayConfigError::Parse {
+        detail: format!("config file is not valid UTF-8: {e}"),
     })?;
     let file_cfg: GatewayFileConfig =
         serde_json::from_str(&raw).map_err(|e| GatewayConfigError::Parse {
@@ -744,12 +832,22 @@ fn encode_hex_lower(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
-/// Generates a CSPRNG Ed25519 signing seed file (`0600` on Unix) and returns its public key hex.
-pub fn generate_signing_key_file(path: &Path, force: bool) -> Result<String, GatewayConfigError> {
+fn write_private_secret_file(
+    path: &Path,
+    bytes: &[u8],
+    force: bool,
+    restrict_new_parent: bool,
+) -> Result<(), GatewayConfigError> {
     if let Ok(meta) = fs::symlink_metadata(path) {
         if meta.file_type().is_symlink() {
             return Err(GatewayConfigError::SymlinkRejected {
                 path: path.display().to_string(),
+            });
+        }
+        if !meta.file_type().is_file() {
+            return Err(GatewayConfigError::Io {
+                path: path.display().to_string(),
+                detail: "output path must be a regular file".to_owned(),
             });
         }
         if !force {
@@ -758,88 +856,12 @@ pub fn generate_signing_key_file(path: &Path, force: bool) -> Result<String, Gat
             });
         }
     }
-    if let Some(parent) = path.parent()
-        && !parent.as_os_str().is_empty()
-        && !parent.exists()
-    {
-        fs::create_dir_all(parent).map_err(|e| GatewayConfigError::Io {
-            path: parent.display().to_string(),
-            detail: e.to_string(),
-        })?;
-    }
-
-    let mut seed = Zeroizing::new([0u8; 32]);
-    getrandom::fill(&mut *seed).map_err(|e| GatewayConfigError::EntropyFailed {
-        detail: e.to_string(),
-    })?;
-    let mut hex_line = Zeroizing::new(encode_hex_lower(&*seed));
-    hex_line.push('\n');
-
-    let mut opts = OpenOptions::new();
-    opts.write(true);
-    if force {
-        opts.create(true).truncate(true);
-    } else {
-        opts.create_new(true);
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.mode(0o600);
-    }
-    let mut file = opts.open(path).map_err(|e| {
-        if e.kind() == std::io::ErrorKind::AlreadyExists {
-            GatewayConfigError::KeyFileExists {
-                path: path.display().to_string(),
-            }
-        } else {
-            GatewayConfigError::Io {
-                path: path.display().to_string(),
-                detail: e.to_string(),
-            }
-        }
-    })?;
-    #[cfg(unix)]
-    if force {
-        use std::os::unix::fs::PermissionsExt;
-        file.set_permissions(fs::Permissions::from_mode(0o600))
-            .map_err(|e| GatewayConfigError::Io {
-                path: path.display().to_string(),
-                detail: e.to_string(),
-            })?;
-    }
-    file.write_all(hex_line.as_bytes())
-        .map_err(|e| GatewayConfigError::Io {
-            path: path.display().to_string(),
-            detail: e.to_string(),
-        })?;
-    file.sync_all().map_err(|e| GatewayConfigError::Io {
-        path: path.display().to_string(),
-        detail: e.to_string(),
-    })?;
-
-    let sk = SigningKey::from_bytes(&seed);
-    Ok(encode_hex_lower(&sk.verifying_key().to_bytes()))
-}
-
-/// Generates a CSPRNG `srx_gw_<64-hex>` Bearer token file (`0600` on Unix) and returns only its `key_sha256`.
-pub fn generate_tenant_token_file(path: &Path, force: bool) -> Result<String, GatewayConfigError> {
-    if let Ok(meta) = fs::symlink_metadata(path) {
-        if meta.file_type().is_symlink() {
-            return Err(GatewayConfigError::SymlinkRejected {
-                path: path.display().to_string(),
-            });
-        }
-        if !force {
-            return Err(GatewayConfigError::KeyFileExists {
-                path: path.display().to_string(),
-            });
-        }
-    }
-    if let Some(parent) = path.parent()
-        && !parent.as_os_str().is_empty()
-    {
-        if let Ok(pm) = fs::symlink_metadata(parent) {
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    match fs::symlink_metadata(parent) {
+        Ok(pm) => {
             if pm.file_type().is_symlink() {
                 return Err(GatewayConfigError::SymlinkRejected {
                     path: parent.display().to_string(),
@@ -851,24 +873,144 @@ pub fn generate_tenant_token_file(path: &Path, force: bool) -> Result<String, Ga
                     detail: "output parent must be a real directory".to_owned(),
                 });
             }
-        } else {
-            fs::create_dir_all(parent).map_err(|e| GatewayConfigError::Io {
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            fs::create_dir_all(parent).map_err(|err| GatewayConfigError::Io {
                 path: parent.display().to_string(),
-                detail: e.to_string(),
+                detail: err.to_string(),
             })?;
+            let pm = fs::symlink_metadata(parent).map_err(|err| GatewayConfigError::Io {
+                path: parent.display().to_string(),
+                detail: err.to_string(),
+            })?;
+            if pm.file_type().is_symlink() || !pm.file_type().is_dir() {
+                return Err(GatewayConfigError::SymlinkRejected {
+                    path: parent.display().to_string(),
+                });
+            }
             #[cfg(unix)]
-            {
+            if restrict_new_parent {
                 use std::os::unix::fs::PermissionsExt;
-                fs::set_permissions(parent, fs::Permissions::from_mode(0o700)).map_err(|e| {
+                fs::set_permissions(parent, fs::Permissions::from_mode(0o700)).map_err(|err| {
                     GatewayConfigError::Io {
                         path: parent.display().to_string(),
-                        detail: e.to_string(),
+                        detail: err.to_string(),
                     }
                 })?;
             }
+            #[cfg(not(unix))]
+            let _ = restrict_new_parent;
+        }
+        Err(e) => {
+            return Err(GatewayConfigError::Io {
+                path: parent.display().to_string(),
+                detail: e.to_string(),
+            });
         }
     }
 
+    let write_to = if force {
+        let seq = SECRET_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        parent.join(format!(
+            ".srx-gateway-secret.tmp.{}.{seq}",
+            std::process::id()
+        ))
+    } else {
+        path.to_path_buf()
+    };
+
+    let mut opts = OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600)
+            .custom_flags(UNIX_O_NOFOLLOW | UNIX_O_NONBLOCK);
+    }
+    let mut file = opts.open(&write_to).map_err(|e| {
+        if !force && e.kind() == std::io::ErrorKind::AlreadyExists {
+            GatewayConfigError::KeyFileExists {
+                path: path.display().to_string(),
+            }
+        } else {
+            GatewayConfigError::Io {
+                path: write_to.display().to_string(),
+                detail: e.to_string(),
+            }
+        }
+    })?;
+
+    let write_res: Result<(), GatewayConfigError> = (|| {
+        let meta = file.metadata().map_err(|e| GatewayConfigError::Io {
+            path: write_to.display().to_string(),
+            detail: e.to_string(),
+        })?;
+        if !meta.file_type().is_file() {
+            return Err(GatewayConfigError::Io {
+                path: write_to.display().to_string(),
+                detail: "created target is not a regular file".to_owned(),
+            });
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            file.set_permissions(fs::Permissions::from_mode(0o600))
+                .map_err(|e| GatewayConfigError::Io {
+                    path: write_to.display().to_string(),
+                    detail: e.to_string(),
+                })?;
+        }
+        file.write_all(bytes).map_err(|e| GatewayConfigError::Io {
+            path: write_to.display().to_string(),
+            detail: e.to_string(),
+        })?;
+        file.sync_all().map_err(|e| GatewayConfigError::Io {
+            path: write_to.display().to_string(),
+            detail: e.to_string(),
+        })?;
+        Ok(())
+    })();
+    drop(file);
+    if let Err(err) = write_res {
+        let _ = fs::remove_file(&write_to);
+        return Err(err);
+    }
+
+    if force {
+        if let Ok(meta) = fs::symlink_metadata(path)
+            && (meta.file_type().is_symlink() || !meta.file_type().is_file())
+        {
+            let _ = fs::remove_file(&write_to);
+            return Err(GatewayConfigError::SymlinkRejected {
+                path: path.display().to_string(),
+            });
+        }
+        if let Err(e) = fs::rename(&write_to, path) {
+            let _ = fs::remove_file(&write_to);
+            return Err(GatewayConfigError::Io {
+                path: path.display().to_string(),
+                detail: e.to_string(),
+            });
+        }
+    }
+    Ok(())
+}
+
+/// Generates a CSPRNG Ed25519 signing seed file (`0600` on Unix) and returns its public key hex.
+pub fn generate_signing_key_file(path: &Path, force: bool) -> Result<String, GatewayConfigError> {
+    let mut seed = Zeroizing::new([0u8; 32]);
+    getrandom::fill(&mut *seed).map_err(|e| GatewayConfigError::EntropyFailed {
+        detail: e.to_string(),
+    })?;
+    let mut hex_line = Zeroizing::new(encode_hex_lower(&*seed));
+    hex_line.push('\n');
+    write_private_secret_file(path, hex_line.as_bytes(), force, false)?;
+    let sk = SigningKey::from_bytes(&seed);
+    Ok(encode_hex_lower(&sk.verifying_key().to_bytes()))
+}
+
+/// Generates a CSPRNG `srx_gw_<64-hex>` Bearer token file (`0600` on Unix) and returns only its `key_sha256`.
+pub fn generate_tenant_token_file(path: &Path, force: bool) -> Result<String, GatewayConfigError> {
     let mut raw = Zeroizing::new([0u8; 32]);
     getrandom::fill(&mut *raw).map_err(|e| GatewayConfigError::EntropyFailed {
         detail: e.to_string(),
@@ -877,49 +1019,66 @@ pub fn generate_tenant_token_file(path: &Path, force: bool) -> Result<String, Ga
     let digest: [u8; 32] = Sha256::digest(token.as_bytes()).into();
     let digest_hex = encode_hex_lower(&digest);
     let token_line = Zeroizing::new(format!("{}\n", *token));
-
-    let mut opts = OpenOptions::new();
-    opts.write(true);
-    if force {
-        opts.create(true).truncate(true);
-    } else {
-        opts.create_new(true);
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.mode(0o600);
-    }
-    let mut file = opts.open(path).map_err(|e| {
-        if e.kind() == std::io::ErrorKind::AlreadyExists {
-            GatewayConfigError::KeyFileExists {
-                path: path.display().to_string(),
-            }
-        } else {
-            GatewayConfigError::Io {
-                path: path.display().to_string(),
-                detail: e.to_string(),
-            }
-        }
-    })?;
-    #[cfg(unix)]
-    if force {
-        use std::os::unix::fs::PermissionsExt;
-        file.set_permissions(fs::Permissions::from_mode(0o600))
-            .map_err(|e| GatewayConfigError::Io {
-                path: path.display().to_string(),
-                detail: e.to_string(),
-            })?;
-    }
-    file.write_all(token_line.as_bytes())
-        .map_err(|e| GatewayConfigError::Io {
-            path: path.display().to_string(),
-            detail: e.to_string(),
-        })?;
-    file.sync_all().map_err(|e| GatewayConfigError::Io {
-        path: path.display().to_string(),
-        detail: e.to_string(),
-    })?;
-
+    write_private_secret_file(path, token_line.as_bytes(), force, true)?;
     Ok(digest_hex)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn secret_generation_and_bounded_reads_reject_symlinks() {
+        let stamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
+        let dir =
+            std::env::temp_dir().join(format!("srx-gateway-cfg-{}-{stamp}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        if let Err(e) = fs::create_dir_all(&dir) {
+            panic!("mkdir failed: {e}");
+        }
+        let key_path = dir.join("signing.key");
+        let pk1 = match generate_signing_key_file(&key_path, false) {
+            Ok(pk) => pk,
+            Err(e) => panic!("gen key failed: {e}"),
+        };
+        assert_eq!(pk1.len(), 64);
+        assert!(matches!(
+            generate_signing_key_file(&key_path, false),
+            Err(GatewayConfigError::KeyFileExists { .. })
+        ));
+        let pk2 = match generate_signing_key_file(&key_path, true) {
+            Ok(pk) => pk,
+            Err(e) => panic!("force gen key failed: {e}"),
+        };
+        assert_eq!(pk2.len(), 64);
+
+        #[cfg(unix)]
+        {
+            let link_key = dir.join("link.key");
+            if let Err(e) = std::os::unix::fs::symlink(&key_path, &link_key) {
+                panic!("symlink key failed: {e}");
+            }
+            assert!(matches!(
+                generate_signing_key_file(&link_key, true),
+                Err(GatewayConfigError::SymlinkRejected { .. })
+            ));
+            assert!(matches!(
+                read_regular_file_capped(&link_key, 4096, true),
+                Err(GatewayConfigError::SymlinkRejected { .. })
+            ));
+
+            let link_dir = dir.join("link-dir");
+            if let Err(e) = std::os::unix::fs::symlink(&dir, &link_dir) {
+                panic!("symlink dir failed: {e}");
+            }
+            assert!(matches!(
+                generate_signing_key_file(&link_dir.join("k.key"), true),
+                Err(GatewayConfigError::SymlinkRejected { .. })
+            ));
+        }
+
+        let _ = fs::remove_dir_all(&dir);
+    }
 }
