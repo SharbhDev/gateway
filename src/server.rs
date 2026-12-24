@@ -14,7 +14,9 @@ use crate::canary::{
     HostHealthRegistry, evaluate_canary_response, extract_assistant_content,
 };
 use crate::metrics::GatewayMetrics;
-use crate::privacy::{RiskTier, TenantRegistry, UpstreamKeyShards, derive_prompt_cache_key};
+use crate::privacy::{
+    RiskTier, TenantRecord, TenantRegistry, UpstreamKeyShards, derive_prompt_cache_key,
+};
 use bytes::Bytes;
 use ed25519_dalek::SigningKey;
 use http_body_util::combinators::BoxBody;
@@ -126,6 +128,7 @@ pub struct UpstreamTarget {
     pub provider: String,
     pub base_url: String,
     pub key_shards: Option<UpstreamKeyShards>,
+    pub model_map: BTreeMap<String, String>,
 }
 
 impl std::fmt::Debug for UpstreamTarget {
@@ -134,6 +137,7 @@ impl std::fmt::Debug for UpstreamTarget {
             .field("provider", &self.provider)
             .field("base_url", &self.base_url)
             .field("has_key_shards", &self.key_shards.is_some())
+            .field("model_map_len", &self.model_map.len())
             .finish()
     }
 }
@@ -219,6 +223,15 @@ impl GatewayConfig {
             self.in_price_per_mtok_micros,
             self.out_price_per_mtok_micros,
         )
+    }
+
+    /// Returns a provider-specific model alias when configured for a fallback upstream.
+    pub fn mapped_model_for(&self, provider: &str, model_id: &str) -> Option<&str> {
+        self.fallback_upstreams
+            .iter()
+            .find(|t| t.provider == provider)
+            .and_then(|t| t.model_map.get(model_id))
+            .map(String::as_str)
     }
 
     /// Schedules an atomic billing snapshot write when `billing_state_path` is configured.
@@ -594,6 +607,61 @@ fn inject_prompt_cache_key(body: &[u8], cache_key: &str) -> (Bytes, String, u64,
     (Bytes::from(out), model, prefill_est, max_out)
 }
 
+fn is_safe_request_id(raw: &str) -> bool {
+    !raw.is_empty()
+        && raw.len() <= 128
+        && !raw.chars().any(|c| {
+            c.is_control()
+                || matches!(
+                    c,
+                    '\u{061C}'
+                        | '\u{200E}'
+                        | '\u{200F}'
+                        | '\u{202A}'..='\u{202E}'
+                        | '\u{2066}'..='\u{2069}'
+                )
+        })
+}
+
+fn rewrite_json_model_field(body: &Bytes, mapped_model: &str) -> Bytes {
+    let Ok(mut val) = serde_json::from_slice::<serde_json::Value>(body) else {
+        return body.clone();
+    };
+    if let Some(obj) = val.as_object_mut() {
+        obj.insert(
+            "model".to_owned(),
+            serde_json::Value::String(mapped_model.to_owned()),
+        );
+        return serde_json::to_vec(&val)
+            .map(Bytes::from)
+            .unwrap_or_else(|_| body.clone());
+    }
+    body.clone()
+}
+
+fn filter_models_list_for_tenant(resp_bytes: Bytes, tenant: &TenantRecord) -> Bytes {
+    if tenant.allowed_models.is_empty() {
+        return resp_bytes;
+    }
+    let Ok(mut val) = serde_json::from_slice::<serde_json::Value>(&resp_bytes) else {
+        return resp_bytes;
+    };
+    if let Some(arr) = val
+        .get_mut("data")
+        .and_then(serde_json::Value::as_array_mut)
+    {
+        arr.retain(|item| {
+            item.get("id")
+                .and_then(serde_json::Value::as_str)
+                .is_some_and(|id| tenant.allows_model(id))
+        });
+        return serde_json::to_vec(&val)
+            .map(Bytes::from)
+            .unwrap_or(resp_bytes);
+    }
+    resp_bytes
+}
+
 fn prepare_embeddings_body(body: Bytes) -> (Bytes, String, u64, u64) {
     let Ok(val) = serde_json::from_slice::<serde_json::Value>(&body) else {
         return (body, "unknown".to_owned(), 256, 0);
@@ -756,7 +824,7 @@ async fn handle_request(
             .headers()
             .get("x-request-id")
             .and_then(|v| v.to_str().ok())
-            .filter(|s| !s.is_empty() && s.len() <= 128)
+            .filter(|s| is_safe_request_id(s))
             .map(str::to_owned)
             .unwrap_or_else(next_request_id);
         let total_candidates = candidates.len();
@@ -800,10 +868,18 @@ async fn handle_request(
                     if !cand_sticky {
                         cfg.metrics.inc(&cfg.metrics.upstream_failovers_total);
                     }
+                    let resp_bytes = if status.is_success() {
+                        filter_models_list_for_tenant(resp_bytes, &tenant)
+                    } else {
+                        resp_bytes
+                    };
                     let body = Full::new(resp_bytes).map_err(|n| match n {}).boxed();
                     return Ok(Response::builder()
                         .status(status)
                         .header(CONTENT_TYPE, content_type)
+                        .header(CACHE_CONTROL, "no-store")
+                        .header("x-content-type-options", "nosniff")
+                        .header("x-request-id", &request_id)
                         .header("x-srx-upstream-provider", &cand_provider)
                         .header(
                             "x-srx-sticky-hit",
@@ -908,14 +984,14 @@ async fn handle_request(
         .headers()
         .get("x-request-id")
         .and_then(|v| v.to_str().ok())
-        .filter(|s| !s.is_empty() && s.len() <= 128)
+        .filter(|s| is_safe_request_id(s))
         .map(str::to_owned)
         .unwrap_or_else(next_request_id);
     let idem_key = req
         .headers()
         .get("idempotency-key")
         .and_then(|v| v.to_str().ok())
-        .filter(|s| !s.is_empty() && s.len() <= 128)
+        .filter(|s| is_safe_request_id(s))
         .map(str::to_owned)
         .unwrap_or_else(|| request_id.clone());
 
@@ -1052,7 +1128,7 @@ async fn handle_request(
     };
 
     let total_candidates = candidates.len();
-    let mut chosen: Option<(String, bool, UpstreamHead)> = None;
+    let mut chosen: Option<(String, String, bool, UpstreamHead)> = None;
     let mut last_before_err: Option<String> = None;
     for (idx, (cand_provider, cand_base_url, cand_sticky)) in candidates.into_iter().enumerate() {
         let Some(upstream_key) = cfg
@@ -1062,13 +1138,18 @@ async fn handle_request(
             last_before_err = Some("upstream key shard unavailable".to_owned());
             continue;
         };
+        let mapped_model = cfg.mapped_model_for(&cand_provider, &model_id);
+        let attempt_body = match mapped_model {
+            Some(alias) => rewrite_json_model_field(&fwd_body, alias),
+            None => fwd_body.clone(),
+        };
         let t0 = Instant::now();
         match send_upstream_head(
             &cand_base_url,
             "POST",
             &path,
             &upstream_key,
-            Some(fwd_body.clone()),
+            Some(attempt_body),
             &request_id,
             Some(pool.as_ref()),
             Some(cfg.metrics.as_ref()),
@@ -1094,7 +1175,8 @@ async fn handle_request(
                 if !cand_sticky {
                     cfg.metrics.inc(&cfg.metrics.upstream_failovers_total);
                 }
-                chosen = Some((cand_provider, cand_sticky, head));
+                let served_model_id = mapped_model.unwrap_or(&model_id).to_owned();
+                chosen = Some((cand_provider, served_model_id, cand_sticky, head));
                 break;
             }
             Err(UpstreamPostError::BeforeResponse(msg)) => {
@@ -1121,7 +1203,7 @@ async fn handle_request(
             }
         }
     }
-    let Some((sel_provider, sticky_hit, up_head)) = chosen else {
+    let Some((sel_provider, served_model_id, sticky_hit, up_head)) = chosen else {
         cfg.metrics.inc(&cfg.metrics.requests_upstream_errors_total);
         if tenant.mode == GatewayMode::Metered {
             let _ = cfg.metered.settle(&idem_key, 0);
@@ -1151,9 +1233,9 @@ async fn handle_request(
         cfg.metrics.inc(&cfg.metrics.requests_sse_total);
         let prefill_cost = estimate_worst_case_micros(prefill_est, in_price_per_mtok_micros, 0, 0);
         let att_payload = RouteAttestationPayload {
-            request_id,
+            request_id: request_id.clone(),
             upstream_provider: sel_provider.clone(),
-            model_id,
+            model_id: served_model_id,
             zdr_contract_id: tenant.zdr_contract_id,
             cache_hit_tokens: 0,
             cost_micros: prefill_cost,
@@ -1195,6 +1277,8 @@ async fn handle_request(
             .status(status)
             .header(CONTENT_TYPE, content_type)
             .header(CACHE_CONTROL, "no-cache")
+            .header("x-content-type-options", "nosniff")
+            .header("x-request-id", &request_id)
             .header("x-srx-upstream-provider", &sel_provider)
             .header(
                 "x-srx-sticky-hit",
@@ -1289,9 +1373,9 @@ async fn handle_request(
     };
 
     let att_payload = RouteAttestationPayload {
-        request_id,
+        request_id: request_id.clone(),
         upstream_provider: sel_provider.clone(),
-        model_id,
+        model_id: served_model_id,
         zdr_contract_id: tenant.zdr_contract_id,
         cache_hit_tokens: cached_tok,
         cost_micros,
@@ -1304,6 +1388,9 @@ async fn handle_request(
     let resp = Response::builder()
         .status(status)
         .header(CONTENT_TYPE, content_type)
+        .header(CACHE_CONTROL, "no-store")
+        .header("x-content-type-options", "nosniff")
+        .header("x-request-id", &request_id)
         .header("x-srx-upstream-provider", &sel_provider)
         .header(
             "x-srx-sticky-hit",
@@ -1568,9 +1655,12 @@ async fn run_canary_probe_for_target(
     base_url: &str,
 ) -> CanaryProbeRecord {
     let checked = now_utc_secs();
+    let target_model = cfg
+        .mapped_model_for(provider, &schedule.model_id)
+        .unwrap_or(&schedule.model_id);
     let failed_record = |verdict: CanaryProbeVerdict| CanaryProbeRecord {
         upstream_provider: provider.to_owned(),
-        model_id: schedule.model_id.clone(),
+        model_id: target_model.to_owned(),
         probe_id: schedule.probe_id.clone(),
         verdict,
         expected_sha256: schedule.expected_canonical_sha256.clone(),
@@ -1583,7 +1673,7 @@ async fn run_canary_probe_for_target(
         return rec;
     };
     let body = serde_json::json!({
-        "model": schedule.model_id,
+        "model": target_model,
         "temperature": 0,
         "max_tokens": 256,
         "messages": [{"role": "user", "content": schedule.prompt}],
@@ -1619,7 +1709,7 @@ async fn run_canary_probe_for_target(
     let spec = CanaryProbeSpec {
         probe_id: schedule.probe_id.clone(),
         upstream_provider: provider.to_owned(),
-        model_id: schedule.model_id.clone(),
+        model_id: target_model.to_owned(),
         required_json_keys: schedule.required_json_keys.clone(),
         expected_canonical_sha256: schedule.expected_canonical_sha256.clone(),
     };

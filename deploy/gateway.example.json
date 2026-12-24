@@ -8,6 +8,9 @@
       "base_url": "https://api.together.xyz",
       "upstream_shards": {
         "vetted": "SRX_GW_FALLBACK_VETTED"
+      },
+      "model_map": {
+        "deepseek-ai/DeepSeek-V3": "deepseek-ai/DeepSeek-V3-0324"
       }
     }
   ],

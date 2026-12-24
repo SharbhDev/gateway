@@ -2312,6 +2312,7 @@ async fn gateway_fails_over_to_healthy_secondary_when_primary_is_quarantined_and
             provider: "secondary".to_owned(),
             base_url: format!("http://{secondary_addr}"),
             key_shards: None,
+            model_map: BTreeMap::new(),
         }],
         signing_key_id: "gw-fo".to_owned(),
         signing_key: sk,
@@ -2523,6 +2524,7 @@ async fn multi_upstream_canary_probes_all_targets_and_recovers_primary() {
             provider: "secondary".to_owned(),
             base_url: format!("http://{secondary_addr}"),
             key_shards: None,
+            model_map: BTreeMap::new(),
         }],
         signing_key_id: "gw-mc".to_owned(),
         signing_key: SigningKey::from_bytes(&[0x51u8; 32]),
@@ -2760,6 +2762,7 @@ async fn active_failover_retries_on_dead_primary_and_trips_passive_circuit_break
             provider: "secondary".to_owned(),
             base_url: format!("http://{secondary_addr}"),
             key_shards: None,
+            model_map: BTreeMap::new(),
         }],
         signing_key_id: "gw-af".to_owned(),
         signing_key: sk,
@@ -3173,6 +3176,7 @@ async fn http_503_active_failover_uses_fallback_key_shard_and_trips_passive_brea
             provider: "secondary".to_owned(),
             base_url: format!("http://{secondary_addr}"),
             upstream_shards: secondary_shards,
+            model_map: BTreeMap::new(),
         }],
         signing_key_id: "gw-503".to_owned(),
         signing_key_path: None,
@@ -3690,6 +3694,7 @@ async fn metrics_reports_quarantine_gauges_for_primary_and_all_fallbacks() {
             provider: "secondary".to_owned(),
             base_url: "http://127.0.0.1:9".to_owned(),
             key_shards: None,
+            model_map: BTreeMap::new(),
         }],
         signing_key_id: "gw-mg".to_owned(),
         signing_key: SigningKey::from_bytes(&[0x64u8; 32]),
@@ -4183,6 +4188,298 @@ async fn sse_keepalive_stream_returns_connection_on_eof_and_discards_on_early_di
     let s4 = raw_http_request(gw_addr, &post_sse("ska-4")).await;
     assert!(s4.starts_with("HTTP/1.1 200 "), "{s4}");
     assert_eq!(accepts.load(Ordering::SeqCst), 2);
+
+    let _ = tx.send(());
+    let _ = gw_task.await;
+    up_task.abort();
+}
+
+#[tokio::test]
+async fn fallback_model_map_rewrites_model_on_failover_and_echoes_request_id_and_nosniff() {
+    use gateway::billing::PackCaps;
+    use gateway::config::{
+        FallbackUpstreamFileEntry, GatewayFileConfig, TenantFileEntry,
+        load_gateway_runtime_with_env,
+    };
+    use gateway::server::serve_on_listener_with_shutdown;
+    use std::sync::Mutex;
+
+    let primary_listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .unwrap_or_else(|e| panic!("bind primary: {e}"));
+    let primary_addr = primary_listener
+        .local_addr()
+        .unwrap_or_else(|e| panic!("primary addr: {e}"));
+    let primary_task = tokio::spawn(async move {
+        if let Ok((mut tcp, _)) = primary_listener.accept().await {
+            let mut buf = vec![0u8; 4096];
+            let _ = tcp.read(&mut buf).await;
+            let body = r#"{"error":"overloaded"}"#;
+            let resp = format!(
+                "HTTP/1.1 503 Service Unavailable\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = tcp.write_all(resp.as_bytes()).await;
+        }
+    });
+
+    let captured_fb = Arc::new(Mutex::new(String::new()));
+    let captured_fb_srv = Arc::clone(&captured_fb);
+    let fb_listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .unwrap_or_else(|e| panic!("bind fallback: {e}"));
+    let fb_addr = fb_listener
+        .local_addr()
+        .unwrap_or_else(|e| panic!("fallback addr: {e}"));
+    let fb_task = tokio::spawn(async move {
+        if let Ok((mut tcp, _)) = fb_listener.accept().await {
+            let mut buf = vec![0u8; 8192];
+            let n = tcp.read(&mut buf).await.unwrap_or(0);
+            if let Ok(mut g) = captured_fb_srv.lock() {
+                *g = String::from_utf8_lossy(&buf[..n]).into_owned();
+            }
+            let body = r#"{"id":"fb-map","choices":[{"message":{"content":"mapped-ok"}}],"usage":{"prompt_tokens":10,"completion_tokens":5}}"#;
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = tcp.write_all(resp.as_bytes()).await;
+        }
+    });
+
+    let dir = std::env::temp_dir().join(format!("srx_gw_wave_l_map_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap_or_else(|e| panic!("mkdir: {e}"));
+
+    let sk = SigningKey::from_bytes(&[0x68u8; 32]);
+    let seed_hex: String = sk.to_bytes().iter().map(|b| format!("{b:02x}")).collect();
+    let mut keys = BTreeMap::new();
+    keys.insert("gw-map".to_owned(), key_hex(&sk));
+
+    let mut primary_shards = BTreeMap::new();
+    primary_shards.insert(RiskTier::Vetted, "SRX_TEST_MAP_PRI".to_owned());
+    let mut model_map = BTreeMap::new();
+    model_map.insert(
+        "deepseek-ai/DeepSeek-V3".to_owned(),
+        "accounts/fireworks/models/deepseek-v3".to_owned(),
+    );
+
+    let file_cfg = GatewayFileConfig {
+        listen: "127.0.0.1:0".to_owned(),
+        upstream_base_url: format!("http://{primary_addr}"),
+        upstream_provider: "primary".to_owned(),
+        fallback_upstreams: vec![FallbackUpstreamFileEntry {
+            provider: "fireworks".to_owned(),
+            base_url: format!("http://{fb_addr}"),
+            upstream_shards: BTreeMap::new(),
+            model_map,
+        }],
+        signing_key_id: "gw-map".to_owned(),
+        signing_key_path: None,
+        signing_key_hex_env: Some("SRX_TEST_MAP_SIGN".to_owned()),
+        hmac_secret_env: "SRX_TEST_MAP_HMAC".to_owned(),
+        in_price_per_mtok_micros: 300_000,
+        out_price_per_mtok_micros: 1_200_000,
+        model_prices: BTreeMap::new(),
+        pack_caps: PackCaps::default(),
+        tenants: vec![TenantFileEntry {
+            tenant_id: "t-map".to_owned(),
+            key_sha256: None,
+            token_env: Some("SRX_TEST_MAP_TOK".to_owned()),
+            mode: GatewayMode::Metered,
+            risk_tier: RiskTier::Vetted,
+            zdr_contract_id: "dpa-map".to_owned(),
+            initial_credit_micros: 100_000,
+            max_rpm: None,
+            allowed_models: Vec::new(),
+        }],
+        upstream_shards: primary_shards,
+        billing_state_path: None,
+        tls_cert_path: None,
+        tls_key_path: None,
+        canary: None,
+    };
+    let cfg_path = dir.join("gateway.json");
+    std::fs::write(
+        &cfg_path,
+        serde_json::to_string_pretty(&file_cfg).unwrap_or_default(),
+    )
+    .unwrap_or_else(|e| panic!("write cfg: {e}"));
+
+    let (_listen, cfg, _) = load_gateway_runtime_with_env(&cfg_path, |name| match name {
+        "SRX_TEST_MAP_SIGN" => Some(seed_hex.clone()),
+        "SRX_TEST_MAP_HMAC" => Some("0123456789abcdef-map".to_owned()),
+        "SRX_TEST_MAP_PRI" => Some("map-upstream-key".to_owned()),
+        "SRX_TEST_MAP_TOK" => Some("srx_gw_map_tenant_tok".to_owned()),
+        _ => None,
+    })
+    .unwrap_or_else(|e| panic!("load map cfg: {e}"));
+    let cfg = Arc::new(cfg);
+
+    let gw_listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .unwrap_or_else(|e| panic!("bind gw: {e}"));
+    let gw_addr = gw_listener
+        .local_addr()
+        .unwrap_or_else(|e| panic!("gw addr: {e}"));
+    let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+    let gw_task = tokio::spawn(serve_on_listener_with_shutdown(gw_listener, cfg, async {
+        let _ = rx.await;
+    }));
+
+    let body = r#"{"model":"deepseek-ai/DeepSeek-V3","messages":[{"role":"user","content":"hi"}]}"#;
+    let req = format!(
+        "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer srx_gw_map_tenant_tok\r\nContent-Type: application/json\r\nX-Request-Id: map-req-1\r\nIdempotency-Key: map-req-1\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    );
+    let resp = raw_http_request(gw_addr, &req).await;
+    assert!(resp.starts_with("HTTP/1.1 200 "), "{resp}");
+    let header_val = |name: &str| -> String {
+        resp.lines()
+            .find_map(|line| {
+                let (k, v) = line.split_once(':')?;
+                if k.eq_ignore_ascii_case(name) {
+                    Some(v.trim().to_owned())
+                } else {
+                    None
+                }
+            })
+            .unwrap_or_default()
+    };
+    assert_eq!(header_val("x-request-id"), "map-req-1");
+    assert_eq!(header_val("x-content-type-options"), "nosniff");
+    assert_eq!(header_val("cache-control"), "no-store");
+    assert_eq!(header_val("x-srx-upstream-provider"), "fireworks");
+    assert_eq!(header_val("x-srx-sticky-hit"), "false");
+
+    let fb_req = captured_fb.lock().map(|g| g.clone()).unwrap_or_default();
+    assert!(
+        fb_req.contains("accounts/fireworks/models/deepseek-v3"),
+        "{fb_req}"
+    );
+
+    let att = verify_route_attestation_header(
+        &header_val("x-srx-route-attestation"),
+        &keys,
+        &BTreeSet::new(),
+        Some("map-req-1"),
+    )
+    .unwrap_or_else(|e| panic!("verify map att: {e}"));
+    assert_eq!(att.payload.request_id, "map-req-1");
+    assert_eq!(att.payload.upstream_provider, "fireworks");
+    assert_eq!(
+        att.payload.model_id,
+        "accounts/fireworks/models/deepseek-v3"
+    );
+
+    let _ = tx.send(());
+    let _ = gw_task.await;
+    primary_task.abort();
+    fb_task.abort();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn models_endpoint_filters_response_by_tenant_allowed_models_and_echoes_request_id() {
+    use gateway::billing::{BurstRpmLimiter, ModelPriceTable, PackCaps};
+    use gateway::server::serve_on_listener_with_shutdown;
+
+    let up_listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .unwrap_or_else(|e| panic!("bind up: {e}"));
+    let up_addr = up_listener
+        .local_addr()
+        .unwrap_or_else(|e| panic!("up addr: {e}"));
+    let up_task = tokio::spawn(async move {
+        while let Ok((mut tcp, _)) = up_listener.accept().await {
+            let mut buf = vec![0u8; 4096];
+            let _ = tcp.read(&mut buf).await;
+            let body = r#"{"object":"list","data":[{"id":"fast-small"},{"id":"frontier-big"},{"id":"embed-tiny"}]}"#;
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = tcp.write_all(resp.as_bytes()).await;
+        }
+    });
+
+    let mut tenants = TenantRegistry::new();
+    tenants.register_key(
+        "t-all",
+        "srx_gw_models_all_tok",
+        GatewayMode::Metered,
+        RiskTier::Vetted,
+        "dpa-m1",
+    );
+    tenants.register_key(
+        "t-limited",
+        "srx_gw_models_lim_tok",
+        GatewayMode::Metered,
+        RiskTier::Vetted,
+        "dpa-m2",
+    );
+    tenants.set_tenant_allowed_models(
+        "t-limited",
+        vec!["fast-small".to_owned(), "embed-tiny".to_owned()],
+    );
+    let mut shards = UpstreamKeyShards::new();
+    shards.insert(RiskTier::Vetted, "models-upstream-key".to_owned());
+
+    let cfg = Arc::new(GatewayConfig {
+        upstream_base_url: format!("http://{up_addr}"),
+        upstream_provider: "primary".to_owned(),
+        fallback_upstreams: Vec::new(),
+        signing_key_id: "gw-mod".to_owned(),
+        signing_key: SigningKey::from_bytes(&[0x69u8; 32]),
+        hmac_secret: Zeroizing::new(b"0123456789abcdef-mod".to_vec()),
+        tenants,
+        key_shards: shards,
+        metered: MeteredLedger::new(),
+        pack: PackLedger::new(PackCaps::default()),
+        health: HostHealthRegistry::new(),
+        metrics: Arc::new(GatewayMetrics::default()),
+        billing_state_path: None,
+        tls_server_config: None,
+        rpm_limiter: BurstRpmLimiter::new(),
+        model_prices: ModelPriceTable::new(),
+        in_price_per_mtok_micros: 300_000,
+        out_price_per_mtok_micros: 1_200_000,
+    });
+
+    let gw_listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .unwrap_or_else(|e| panic!("bind gw: {e}"));
+    let gw_addr = gw_listener
+        .local_addr()
+        .unwrap_or_else(|e| panic!("gw addr: {e}"));
+    let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+    let gw_task = tokio::spawn(serve_on_listener_with_shutdown(gw_listener, cfg, async {
+        let _ = rx.await;
+    }));
+
+    let r_all = raw_http_request(
+        gw_addr,
+        "GET /v1/models HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer srx_gw_models_all_tok\r\nX-Request-Id: mod-all-1\r\nConnection: close\r\n\r\n",
+    )
+    .await;
+    assert!(r_all.starts_with("HTTP/1.1 200 "), "{r_all}");
+    assert!(r_all.contains("x-request-id: mod-all-1"), "{r_all}");
+    assert!(r_all.contains("x-content-type-options: nosniff"), "{r_all}");
+    assert!(r_all.contains("cache-control: no-store"), "{r_all}");
+    assert!(r_all.contains("fast-small"), "{r_all}");
+    assert!(r_all.contains("frontier-big"), "{r_all}");
+    assert!(r_all.contains("embed-tiny"), "{r_all}");
+
+    let r_lim = raw_http_request(
+        gw_addr,
+        "GET /v1/models HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer srx_gw_models_lim_tok\r\nX-Request-Id: mod-lim-1\r\nConnection: close\r\n\r\n",
+    )
+    .await;
+    assert!(r_lim.starts_with("HTTP/1.1 200 "), "{r_lim}");
+    assert!(r_lim.contains("x-request-id: mod-lim-1"), "{r_lim}");
+    assert!(r_lim.contains("fast-small"), "{r_lim}");
+    assert!(r_lim.contains("embed-tiny"), "{r_lim}");
+    assert!(!r_lim.contains("frontier-big"), "{r_lim}");
 
     let _ = tx.send(());
     let _ = gw_task.await;

@@ -69,6 +69,8 @@ pub struct FallbackUpstreamFileEntry {
     pub base_url: String,
     #[serde(default)]
     pub upstream_shards: BTreeMap<RiskTier, String>,
+    #[serde(default)]
+    pub model_map: BTreeMap<String, String>,
 }
 
 /// On-disk JSON configuration for a self-hosted `srx-gateway` instance.
@@ -586,10 +588,24 @@ where
             }
             Some(shards)
         };
+        let mut model_map = BTreeMap::new();
+        for (from_model, to_model) in &entry.model_map {
+            let from_trimmed = from_model.trim();
+            let to_trimmed = to_model.trim();
+            if from_trimmed.is_empty() || to_trimmed.is_empty() {
+                return Err(GatewayConfigError::InvalidConfig {
+                    detail: format!(
+                        "fallback upstream '{prov}' model_map keys and values must not be empty"
+                    ),
+                });
+            }
+            model_map.insert(from_trimmed.to_owned(), to_trimmed.to_owned());
+        }
         fallback_upstreams.push(UpstreamTarget {
             provider: entry.provider.clone(),
             base_url: entry.base_url.clone(),
             key_shards: fallback_shards,
+            model_map,
         });
     }
 
