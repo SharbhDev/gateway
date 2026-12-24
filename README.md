@@ -123,8 +123,10 @@ Three consecutive failures passively quarantine a host for 60 seconds and increm
 Passive cooldown enters half-open state automatically after 60 seconds, while canary quarantines require a healthy canary probe.
 Both `spawn_canary_scheduler` and `srx-gateway canary-once` probe the primary and every fallback target.
 
-Optional `"max_rpm"` on each tenant entry enforces a sliding 60-second burst limit before charging balance or claiming stream slots.
+Optional `"max_rpm"` and `"max_tpm"` on each tenant entry enforce sliding 60-second burst limits before charge or slot acquisition.
 All `429 Too Many Requests` responses emit RFC 9110 `Retry-After`, `x-srx-limit-kind`, `x-srx-quota-state: red`, and `x-srx-quota-reset-at`.
+Config loading accepts only `https://` or loopback `http://` URLs for primary and fallback upstreams.
+Dial-time IP checks block IMDS, link-local, unspecified, multicast, broadcast, and IPv4-mapped equivalents.
 
 Optional `"model_prices"` overrides default input and output USD micros per million tokens for named models.
 Optional `"allowed_models"` on each tenant entry restricts access by exact model name and returns `403 Forbidden` (`srx_gateway_requests_model_denied_total`) before billing or RPM consumption.
@@ -141,9 +143,10 @@ Existing metered balances stay intact on reload; new metered tenants receive `in
 * `POST /v1/chat/completions` and `POST /v1/responses`: Blind-streaming inference endpoints with zero-buffering `text/event-stream` SSE passthrough, live `pack` stream slot holding, automatic mid-stream `metered` bill-on-disconnect settlement, `usage` + `cached_tokens` billing, signed `x-srx-route-attestation`, and optional `x-srx-work-class: off_peak_batch` (`0.35x` weight in `pack` mode; cached input weighted at `0.1x`).
 * `POST /v1/embeddings`: Authenticated OpenAI-compatible embeddings proxy without `prompt_cache_key` mutation, with prompt-token billing, active failover, and signed `x-srx-route-attestation`.
 * Wrong HTTP methods return `405 Method Not Allowed` with an `Allow` header.
-* `srx-gateway serve` stops cleanly on `SIGINT` and `SIGTERM`, drains in-flight connections for up to 5 seconds, flushes the billing snapshot off the Tokio workers, and aborts background tasks.
-* `srx-gateway serve` caps concurrent client connections at `1024`, caches a shared `rustls` root store, pools HTTP/1.1 keep-alive upstream sockets (`<= 16` per origin, 45-second TTL, auto-redial on stale EOF, SSE reuse only after clean EOF), and runs `SIGHUP` reloads off the Tokio workers.
-* `GET /metrics` exposes `srx_gateway_active_connections`, `srx_gateway_upstream_latency_ms_{sum,count}`, and `srx_gateway_upstream_pool_{hits,misses}_total`.
+* `srx-gateway serve` stops cleanly on `SIGINT` and `SIGTERM`, closes idle keep-alive sockets immediately, drains active requests for up to 5 seconds, flushes the billing snapshot off the Tokio workers, and aborts background tasks.
+* `srx-gateway serve` enforces 15-second header and 30-second body (`408 Request Timeout`) Slowloris timeouts, caps client HTTP/1.1 buffers at `64 KiB`, bounds non-SSE upstream reads to 120 seconds, and caps concurrent connections at `1024`.
+* `srx-gateway serve` caches a shared `rustls` root store, pools HTTP/1.1 keep-alive upstream sockets (`<= 16` per origin, 45-second TTL, auto-redial on stale EOF, SSE reuse only after clean EOF), and runs `SIGHUP` reloads off the Tokio workers.
+* `GET /metrics` exposes `srx_gateway_active_connections`, `srx_gateway_requests_tpm_limited_total`, `srx_gateway_upstream_latency_ms` histogram (`_bucket`, `_sum`, `_count`), and `srx_gateway_upstream_pool_{hits,misses}_total`.
 
 Run the verification suite:
 

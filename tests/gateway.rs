@@ -4768,3 +4768,289 @@ fn config_rejects_unsafe_primary_url_spoofed_loopback_and_zero_max_tpm() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[tokio::test]
+async fn slowloris_header_and_body_timeouts_close_stalled_clients() {
+    use gateway::server::serve_on_listener_with_timeouts;
+    use std::sync::atomic::Ordering;
+    use std::time::Duration;
+
+    let mut tenants = TenantRegistry::new();
+    tenants.register_key(
+        "tenant-slow",
+        "srx_gw_slowloris_tok_1",
+        GatewayMode::Metered,
+        RiskTier::Standard,
+        "dpa-slow",
+    );
+    let mut shards = UpstreamKeyShards::new();
+    shards.insert(RiskTier::Standard, "up_key_slow");
+    let metered = MeteredLedger::new();
+    let _ = metered
+        .credit("tenant-slow", 1_000_000)
+        .unwrap_or_else(|e| panic!("credit: {e}"));
+    let metrics = Arc::new(GatewayMetrics::default());
+
+    let cfg = Arc::new(GatewayConfig {
+        upstream_base_url: "https://127.0.0.1:1".to_owned(),
+        upstream_provider: "mock".to_owned(),
+        fallback_upstreams: Vec::new(),
+        signing_key_id: "k-slow".to_owned(),
+        signing_key: SigningKey::from_bytes(&[23u8; 32]),
+        hmac_secret: Zeroizing::new(b"secret-slow-hmac-key-0123456789".to_vec()),
+        tenants,
+        key_shards: shards,
+        metered,
+        pack: PackLedger::new(PackCaps::default()),
+        health: HostHealthRegistry::new(),
+        metrics: Arc::clone(&metrics),
+        billing_state_path: None,
+        tls_server_config: None,
+        rpm_limiter: gateway::billing::BurstRpmLimiter::new(),
+        tpm_limiter: gateway::billing::BurstTpmLimiter::new(),
+        model_prices: gateway::billing::ModelPriceTable::new(),
+        in_price_per_mtok_micros: 1_000,
+        out_price_per_mtok_micros: 2_000,
+    });
+
+    let gw_listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .unwrap_or_else(|e| panic!("bind gw: {e}"));
+    let gw_addr = gw_listener
+        .local_addr()
+        .unwrap_or_else(|e| panic!("gw addr: {e}"));
+    let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+    let gw_task = tokio::spawn(serve_on_listener_with_timeouts(
+        gw_listener,
+        cfg,
+        async move {
+            let _ = rx.await;
+        },
+        Duration::from_secs(2),
+        Duration::from_millis(80),
+        Duration::from_millis(80),
+    ));
+
+    // 1. Partial headers without terminator must be closed promptly.
+    let mut hdr_sock = tokio::net::TcpStream::connect(gw_addr)
+        .await
+        .unwrap_or_else(|e| panic!("connect slow hdr: {e}"));
+    hdr_sock
+        .write_all(b"GET /healthz HTTP/1.1\r\nHost: localhost\r\n")
+        .await
+        .unwrap_or_else(|e| panic!("write partial hdr: {e}"));
+    let mut buf = [0u8; 256];
+    let read_res = tokio::time::timeout(Duration::from_secs(1), hdr_sock.read(&mut buf))
+        .await
+        .unwrap_or_else(|e| panic!("header timeout did not close socket: {e}"));
+    match read_res {
+        Ok(0) | Err(_) => {}
+        Ok(n) => {
+            let text = String::from_utf8_lossy(&buf[..n]);
+            assert!(!text.contains("200 OK"), "unexpected 200: {text}");
+        }
+    }
+    drop(hdr_sock);
+
+    // 2. Complete headers with stalled POST body must return HTTP 408 with nosniff + no-store.
+    let mut body_sock = tokio::net::TcpStream::connect(gw_addr)
+        .await
+        .unwrap_or_else(|e| panic!("connect slow body: {e}"));
+    body_sock
+        .write_all(
+            b"POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer srx_gw_slowloris_tok_1\r\nContent-Type: application/json\r\nContent-Length: 500\r\nConnection: close\r\n\r\n{\"a\":",
+        )
+        .await
+        .unwrap_or_else(|e| panic!("write partial body: {e}"));
+    let mut resp = Vec::new();
+    let _ = tokio::time::timeout(Duration::from_secs(2), body_sock.read_to_end(&mut resp))
+        .await
+        .unwrap_or_else(|e| panic!("body timeout did not respond: {e}"));
+    let resp_str = String::from_utf8_lossy(&resp);
+    assert!(resp_str.starts_with("HTTP/1.1 408 "), "{resp_str}");
+    assert!(
+        resp_str.contains("x-content-type-options: nosniff"),
+        "{resp_str}"
+    );
+    assert!(resp_str.contains("cache-control: no-store"), "{resp_str}");
+    drop(body_sock);
+
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert_eq!(metrics.active_connections.load(Ordering::Acquire), 0);
+
+    let _ = tx.send(());
+    let _ = gw_task.await;
+}
+
+#[tokio::test]
+async fn graceful_shutdown_closes_idle_keepalive_connection_immediately() {
+    use gateway::server::serve_on_listener_with_drain;
+    use std::time::{Duration, Instant};
+
+    let cfg = Arc::new(GatewayConfig {
+        upstream_base_url: "https://127.0.0.1:1".to_owned(),
+        upstream_provider: "mock".to_owned(),
+        fallback_upstreams: Vec::new(),
+        signing_key_id: "k-ka-sd".to_owned(),
+        signing_key: SigningKey::from_bytes(&[29u8; 32]),
+        hmac_secret: Zeroizing::new(b"secret-ka-sd-hmac-key-0123456789".to_vec()),
+        tenants: TenantRegistry::new(),
+        key_shards: UpstreamKeyShards::new(),
+        metered: MeteredLedger::new(),
+        pack: PackLedger::new(PackCaps::default()),
+        health: HostHealthRegistry::new(),
+        metrics: Arc::new(GatewayMetrics::default()),
+        billing_state_path: None,
+        tls_server_config: None,
+        rpm_limiter: gateway::billing::BurstRpmLimiter::new(),
+        tpm_limiter: gateway::billing::BurstTpmLimiter::new(),
+        model_prices: gateway::billing::ModelPriceTable::new(),
+        in_price_per_mtok_micros: 1_000,
+        out_price_per_mtok_micros: 2_000,
+    });
+
+    let gw_listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .unwrap_or_else(|e| panic!("bind gw: {e}"));
+    let gw_addr = gw_listener
+        .local_addr()
+        .unwrap_or_else(|e| panic!("gw addr: {e}"));
+    let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+    let gw_task = tokio::spawn(serve_on_listener_with_drain(
+        gw_listener,
+        cfg,
+        async move {
+            let _ = rx.await;
+        },
+        Duration::from_secs(10),
+    ));
+
+    let mut sock = tokio::net::TcpStream::connect(gw_addr)
+        .await
+        .unwrap_or_else(|e| panic!("connect keepalive: {e}"));
+    sock.write_all(b"GET /healthz HTTP/1.1\r\nHost: localhost\r\nConnection: keep-alive\r\n\r\n")
+        .await
+        .unwrap_or_else(|e| panic!("write keepalive req: {e}"));
+    let mut buf = [0u8; 1024];
+    let n = tokio::time::timeout(Duration::from_secs(2), sock.read(&mut buf))
+        .await
+        .unwrap_or_else(|e| panic!("read timeout: {e}"))
+        .unwrap_or_else(|e| panic!("read err: {e}"));
+    let text = String::from_utf8_lossy(&buf[..n]);
+    assert!(text.starts_with("HTTP/1.1 200 "), "{text}");
+
+    let started = Instant::now();
+    let _ = tx.send(());
+    let join_res = tokio::time::timeout(Duration::from_secs(2), gw_task)
+        .await
+        .unwrap_or_else(|e| panic!("idle keepalive delayed shutdown: {e}"));
+    assert!(join_res.is_ok());
+    assert!(
+        started.elapsed() < Duration::from_secs(2),
+        "shutdown took {:?}",
+        started.elapsed()
+    );
+    drop(sock);
+}
+
+#[tokio::test]
+async fn dial_time_ip_guard_blocks_imds_link_local_multicast_and_mapped_ipv6() {
+    use gateway::server::is_allowed_upstream_ip;
+    use std::net::IpAddr;
+
+    for blocked in [
+        "169.254.169.254",
+        "0.0.0.0",
+        "224.0.0.1",
+        "255.255.255.255",
+        "fe80::1",
+        "::",
+        "ff02::1",
+        "::ffff:169.254.169.254",
+        "::ffff:0.0.0.0",
+    ] {
+        let ip: IpAddr = blocked
+            .parse()
+            .unwrap_or_else(|e| panic!("parse {blocked}: {e}"));
+        assert!(!is_allowed_upstream_ip(ip), "must block {blocked}");
+    }
+    for allowed in [
+        "127.0.0.1",
+        "::1",
+        "10.0.0.5",
+        "1.1.1.1",
+        "2606:4700:4700::1111",
+    ] {
+        let ip: IpAddr = allowed
+            .parse()
+            .unwrap_or_else(|e| panic!("parse {allowed}: {e}"));
+        assert!(is_allowed_upstream_ip(ip), "must allow {allowed}");
+    }
+
+    let mut tenants = TenantRegistry::new();
+    tenants.register_key(
+        "tenant-ssrf",
+        "srx_gw_ssrf_guard_tok_1",
+        GatewayMode::Metered,
+        RiskTier::Standard,
+        "dpa-ssrf",
+    );
+    let mut shards = UpstreamKeyShards::new();
+    shards.insert(RiskTier::Standard, "up_key_ssrf");
+    let metered = MeteredLedger::new();
+    let _ = metered
+        .credit("tenant-ssrf", 1_000_000)
+        .unwrap_or_else(|e| panic!("credit: {e}"));
+
+    let cfg = Arc::new(GatewayConfig {
+        upstream_base_url: "https://169.254.169.254".to_owned(),
+        upstream_provider: "imds".to_owned(),
+        fallback_upstreams: Vec::new(),
+        signing_key_id: "k-ssrf".to_owned(),
+        signing_key: SigningKey::from_bytes(&[31u8; 32]),
+        hmac_secret: Zeroizing::new(b"secret-ssrf-hmac-key-0123456789".to_vec()),
+        tenants,
+        key_shards: shards,
+        metered,
+        pack: PackLedger::new(PackCaps::default()),
+        health: HostHealthRegistry::new(),
+        metrics: Arc::new(GatewayMetrics::default()),
+        billing_state_path: None,
+        tls_server_config: None,
+        rpm_limiter: gateway::billing::BurstRpmLimiter::new(),
+        tpm_limiter: gateway::billing::BurstTpmLimiter::new(),
+        model_prices: gateway::billing::ModelPriceTable::new(),
+        in_price_per_mtok_micros: 1_000,
+        out_price_per_mtok_micros: 2_000,
+    });
+
+    let gw_listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .unwrap_or_else(|e| panic!("bind gw: {e}"));
+    let gw_addr = gw_listener
+        .local_addr()
+        .unwrap_or_else(|e| panic!("gw addr: {e}"));
+    let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+    let gw_task = tokio::spawn(serve_on_listener_with_shutdown(
+        gw_listener,
+        cfg,
+        async move {
+            let _ = rx.await;
+        },
+    ));
+
+    let req_body = r#"{"model":"m1","max_tokens":16,"messages":[{"role":"user","content":"hi"}]}"#;
+    let resp = raw_http_request(
+        gw_addr,
+        &format!(
+            "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer srx_gw_ssrf_guard_tok_1\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{req_body}",
+            req_body.len()
+        ),
+    )
+    .await;
+    assert!(resp.starts_with("HTTP/1.1 502 "), "{resp}");
+    assert!(resp.contains("disallowed IP address"), "{resp}");
+
+    let _ = tx.send(());
+    let _ = gw_task.await;
+}

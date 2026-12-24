@@ -28,10 +28,10 @@ use hyper::header::{
 };
 use hyper::service::service_fn;
 use hyper::{Method, Request, Response, StatusCode};
-use hyper_util::rt::TokioIo;
+use hyper_util::rt::{TokioIo, TokioTimer};
 use rustls::pki_types::ServerName;
 use std::collections::{BTreeMap, VecDeque};
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -43,6 +43,10 @@ const MAX_REQUEST_BODY_BYTES: usize = 16 * 1024 * 1024;
 const MAX_SSE_USAGE_LINE_BYTES: usize = 8 * 1024;
 const TLS_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 const UPSTREAM_TIMEOUT: Duration = Duration::from_secs(30);
+const UPSTREAM_BODY_TIMEOUT: Duration = Duration::from_secs(120);
+const DEFAULT_CLIENT_HEADER_READ_TIMEOUT: Duration = Duration::from_secs(15);
+const DEFAULT_CLIENT_BODY_READ_TIMEOUT: Duration = Duration::from_secs(30);
+const MAX_CLIENT_HTTP1_BUF_BYTES: usize = 64 * 1024;
 /// Maximum concurrent client TCP connections accepted simultaneously.
 pub const MAX_CONCURRENT_CONNECTIONS: usize = 1024;
 const DEFAULT_SHUTDOWN_DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
@@ -714,10 +718,65 @@ fn prepare_embeddings_body(body: Bytes) -> (Bytes, String, u64, u64) {
     (body, model, prefill_est, 0)
 }
 
+/// Returns `true` when `ip` is permitted for outbound upstream dialing (blocks IMDS, link-local,
+/// unspecified, multicast, broadcast, and IPv4-mapped equivalents).
+pub fn is_allowed_upstream_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => {
+            !(v4.is_link_local() || v4.is_unspecified() || v4.is_multicast() || v4.is_broadcast())
+        }
+        IpAddr::V6(v6) => {
+            if let Some(v4) = v6.to_ipv4_mapped() {
+                return is_allowed_upstream_ip(IpAddr::V4(v4));
+            }
+            let is_link_local = (v6.segments()[0] & 0xffc0) == 0xfe80;
+            !(v6.is_unspecified() || v6.is_multicast() || is_link_local)
+        }
+    }
+}
+
+async fn connect_checked_upstream(
+    up_host: &str,
+    up_port: u16,
+) -> Result<tokio::net::TcpStream, UpstreamPostError> {
+    let resolved = tokio::time::timeout(
+        UPSTREAM_TIMEOUT,
+        tokio::net::lookup_host((up_host, up_port)),
+    )
+    .await
+    .map_err(|_| UpstreamPostError::BeforeResponse("upstream DNS lookup timed out".to_owned()))?
+    .map_err(|_| UpstreamPostError::BeforeResponse("upstream DNS lookup failed".to_owned()))?;
+    let addrs: Vec<SocketAddr> = resolved.collect();
+    if addrs.is_empty() {
+        return Err(UpstreamPostError::BeforeResponse(
+            "upstream host resolved to no addresses".to_owned(),
+        ));
+    }
+    let allowed: Vec<SocketAddr> = addrs
+        .into_iter()
+        .filter(|addr| is_allowed_upstream_ip(addr.ip()))
+        .collect();
+    if allowed.is_empty() {
+        return Err(UpstreamPostError::BeforeResponse(
+            "upstream resolved to disallowed IP address".to_owned(),
+        ));
+    }
+    let mut last_err = "upstream connect failed".to_owned();
+    for addr in allowed {
+        match tokio::time::timeout(UPSTREAM_TIMEOUT, tokio::net::TcpStream::connect(addr)).await {
+            Ok(Ok(stream)) => return Ok(stream),
+            Ok(Err(_)) => last_err = "upstream connect failed".to_owned(),
+            Err(_) => last_err = "upstream connect timed out".to_owned(),
+        }
+    }
+    Err(UpstreamPostError::BeforeResponse(last_err))
+}
+
 async fn handle_request(
     req: Request<Incoming>,
     cfg: Arc<GatewayConfig>,
     pool: Arc<UpstreamConnPool>,
+    body_read_timeout: Duration,
 ) -> Result<Response<RespBody>, hyper::Error> {
     let method = req.method().clone();
     let path = req.uri().path().to_owned();
@@ -1040,12 +1099,18 @@ async fn handle_request(
         .unwrap_or_else(|| request_id.clone());
 
     let limited = Limited::new(req.into_body(), MAX_REQUEST_BODY_BYTES);
-    let raw_body = match limited.collect().await {
-        Ok(c) => c.to_bytes(),
-        Err(_) => {
+    let raw_body = match tokio::time::timeout(body_read_timeout, limited.collect()).await {
+        Ok(Ok(c)) => c.to_bytes(),
+        Ok(Err(_)) => {
             return Ok(json_error(
                 StatusCode::PAYLOAD_TOO_LARGE,
                 "request body exceeded limit",
+            ));
+        }
+        Err(_) => {
+            return Ok(json_error(
+                StatusCode::REQUEST_TIMEOUT,
+                "request body read timed out",
             ));
         }
     };
@@ -1358,31 +1423,32 @@ async fn handle_request(
         return Ok(resp);
     }
 
-    let resp_bytes = match up_resp.into_body().collect().await {
-        Ok(collected) => {
-            if up_keep_alive {
-                pool.put(up_origin_key, up_sender);
-            }
-            collected.to_bytes()
-        }
-        Err(_) => {
-            // Bill-on-disconnect: settle consumed prefill estimate even on interrupted body.
-            cfg.metrics.inc(&cfg.metrics.requests_upstream_errors_total);
-            if tenant.mode == GatewayMode::Metered {
-                let prefill_cost =
-                    estimate_worst_case_micros(prefill_est, in_price_per_mtok_micros, 0, 0);
-                if let Ok((charged, _)) = cfg.metered.settle(&idem_key, prefill_cost) {
-                    cfg.metrics
-                        .add(&cfg.metrics.metered_billed_micros_total, charged);
-                    cfg.persist_billing_snapshot();
+    let resp_bytes =
+        match tokio::time::timeout(UPSTREAM_BODY_TIMEOUT, up_resp.into_body().collect()).await {
+            Ok(Ok(collected)) => {
+                if up_keep_alive {
+                    pool.put(up_origin_key, up_sender);
                 }
+                collected.to_bytes()
             }
-            return Ok(json_error(
-                StatusCode::BAD_GATEWAY,
-                "upstream stream interrupted",
-            ));
-        }
-    };
+            Ok(Err(_)) | Err(_) => {
+                // Bill-on-disconnect: settle consumed prefill estimate even on interrupted body.
+                cfg.metrics.inc(&cfg.metrics.requests_upstream_errors_total);
+                if tenant.mode == GatewayMode::Metered {
+                    let prefill_cost =
+                        estimate_worst_case_micros(prefill_est, in_price_per_mtok_micros, 0, 0);
+                    if let Ok((charged, _)) = cfg.metered.settle(&idem_key, prefill_cost) {
+                        cfg.metrics
+                            .add(&cfg.metrics.metered_billed_micros_total, charged);
+                        cfg.persist_billing_snapshot();
+                    }
+                }
+                return Ok(json_error(
+                    StatusCode::BAD_GATEWAY,
+                    "upstream stream interrupted",
+                ));
+            }
+        };
 
     let (in_tok, out_tok, cached_tok) = extract_usage_tokens(&resp_bytes).unwrap_or_else(|| {
         let est_out = if is_embeddings {
@@ -1534,13 +1600,11 @@ async fn send_upstream_request(
         .and_then(|v| v.to_str().ok())
         .unwrap_or("application/json")
         .to_owned();
-    let resp_bytes = head
-        .resp
-        .into_body()
-        .collect()
-        .await
-        .map_err(|_| UpstreamPostError::BodyInterrupted)?
-        .to_bytes();
+    let resp_bytes =
+        match tokio::time::timeout(UPSTREAM_BODY_TIMEOUT, head.resp.into_body().collect()).await {
+            Ok(Ok(collected)) => collected.to_bytes(),
+            Ok(Err(_)) | Err(_) => return Err(UpstreamPostError::BodyInterrupted),
+        };
     if head.keep_alive
         && let Some(p) = pool
     {
@@ -1556,13 +1620,7 @@ async fn dial_upstream(
 ) -> Result<UpstreamSender, UpstreamPostError> {
     if is_tls {
         let tls_cfg = shared_rustls_client_config().map_err(UpstreamPostError::BeforeResponse)?;
-        let tcp = tokio::time::timeout(
-            UPSTREAM_TIMEOUT,
-            tokio::net::TcpStream::connect((up_host, up_port)),
-        )
-        .await
-        .map_err(|_| UpstreamPostError::BeforeResponse("upstream connect timed out".to_owned()))?
-        .map_err(|_| UpstreamPostError::BeforeResponse("upstream connect failed".to_owned()))?;
+        let tcp = connect_checked_upstream(up_host, up_port).await?;
         let sni = ServerName::try_from(up_host.to_owned())
             .map_err(|_| UpstreamPostError::BeforeResponse("invalid upstream SNI".to_owned()))?;
         let connector = tokio_rustls::TlsConnector::from(tls_cfg);
@@ -1586,13 +1644,7 @@ async fn dial_upstream(
         });
         Ok(snd)
     } else {
-        let tcp = tokio::time::timeout(
-            UPSTREAM_TIMEOUT,
-            tokio::net::TcpStream::connect((up_host, up_port)),
-        )
-        .await
-        .map_err(|_| UpstreamPostError::BeforeResponse("upstream connect timed out".to_owned()))?
-        .map_err(|_| UpstreamPostError::BeforeResponse("upstream connect failed".to_owned()))?;
+        let tcp = connect_checked_upstream(up_host, up_port).await?;
         let (snd, conn) = tokio::time::timeout(
             UPSTREAM_TIMEOUT,
             hyper::client::conn::http1::handshake(TokioIo::new(tcp)),
@@ -1855,13 +1907,23 @@ impl Drop for ActiveConnGuard {
     }
 }
 
-/// Runs the blind-streaming `hyper 1.x` gateway server until `shutdown` resolves,
-/// capping concurrent connections and draining in-flight connections up to `drain_timeout`.
-pub async fn serve_on_listener_with_drain<F>(
+async fn wait_for_shutdown_watch(rx: &mut tokio::sync::watch::Receiver<bool>) {
+    while !*rx.borrow() {
+        if rx.changed().await.is_err() {
+            return;
+        }
+    }
+}
+
+/// Runs the blind-streaming `hyper 1.x` gateway server with explicit Slowloris header/body
+/// timeouts, capping concurrent connections and draining keep-alive sockets on shutdown.
+pub async fn serve_on_listener_with_timeouts<F>(
     listener: tokio::net::TcpListener,
     cfg: Arc<GatewayConfig>,
     shutdown: F,
     drain_timeout: Duration,
+    header_read_timeout: Duration,
+    body_read_timeout: Duration,
 ) -> Result<(), String>
 where
     F: std::future::Future<Output = ()> + Send,
@@ -1873,6 +1935,7 @@ where
         .map(|s| tokio_rustls::TlsAcceptor::from(Arc::clone(s)));
     let conn_sem = Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_CONNECTIONS));
     let drain_notify = Arc::new(tokio::sync::Notify::new());
+    let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
     let pool = Arc::new(UpstreamConnPool::new());
     loop {
         let permit = tokio::select! {
@@ -1905,11 +1968,22 @@ where
         let cfg_clone = Arc::clone(&cfg);
         let pool_clone = Arc::clone(&pool);
         let acceptor = tls_acceptor.clone();
+        let mut conn_shutdown_rx = shutdown_rx.clone();
         tokio::spawn(async move {
             let _conn_guard = guard;
             let svc = service_fn(move |req| {
-                handle_request(req, Arc::clone(&cfg_clone), Arc::clone(&pool_clone))
+                handle_request(
+                    req,
+                    Arc::clone(&cfg_clone),
+                    Arc::clone(&pool_clone),
+                    body_read_timeout,
+                )
             });
+            let mut builder = hyper::server::conn::http1::Builder::new();
+            builder
+                .timer(TokioTimer::new())
+                .header_read_timeout(header_read_timeout)
+                .max_buf_size(MAX_CLIENT_HTTP1_BUF_BYTES);
             if let Some(acc) = acceptor {
                 let Ok(Ok(tls_stream)) =
                     tokio::time::timeout(TLS_HANDSHAKE_TIMEOUT, acc.accept(stream)).await
@@ -1917,17 +1991,28 @@ where
                     return;
                 };
                 let io = TokioIo::new(tls_stream);
-                let _ = hyper::server::conn::http1::Builder::new()
-                    .serve_connection(io, svc)
-                    .await;
+                let mut conn = std::pin::pin!(builder.serve_connection(io, svc));
+                tokio::select! {
+                    _ = &mut conn => {}
+                    _ = wait_for_shutdown_watch(&mut conn_shutdown_rx) => {
+                        conn.as_mut().graceful_shutdown();
+                        let _ = conn.await;
+                    }
+                }
             } else {
                 let io = TokioIo::new(stream);
-                let _ = hyper::server::conn::http1::Builder::new()
-                    .serve_connection(io, svc)
-                    .await;
+                let mut conn = std::pin::pin!(builder.serve_connection(io, svc));
+                tokio::select! {
+                    _ = &mut conn => {}
+                    _ = wait_for_shutdown_watch(&mut conn_shutdown_rx) => {
+                        conn.as_mut().graceful_shutdown();
+                        let _ = conn.await;
+                    }
+                }
             }
         });
     }
+    let _ = shutdown_tx.send(true);
     if !drain_timeout.is_zero() {
         let _ = tokio::time::timeout(drain_timeout, async {
             loop {
@@ -1941,6 +2026,28 @@ where
         .await;
     }
     Ok(())
+}
+
+/// Runs the blind-streaming `hyper 1.x` gateway server until `shutdown` resolves,
+/// capping concurrent connections and draining in-flight connections up to `drain_timeout`.
+pub async fn serve_on_listener_with_drain<F>(
+    listener: tokio::net::TcpListener,
+    cfg: Arc<GatewayConfig>,
+    shutdown: F,
+    drain_timeout: Duration,
+) -> Result<(), String>
+where
+    F: std::future::Future<Output = ()> + Send,
+{
+    serve_on_listener_with_timeouts(
+        listener,
+        cfg,
+        shutdown,
+        drain_timeout,
+        DEFAULT_CLIENT_HEADER_READ_TIMEOUT,
+        DEFAULT_CLIENT_BODY_READ_TIMEOUT,
+    )
+    .await
 }
 
 /// Runs the blind-streaming `hyper 1.x` gateway server until `shutdown` resolves.
