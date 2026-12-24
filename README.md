@@ -113,6 +113,8 @@ Optional `"canary"` block in `gateway.json` enables periodic background probing 
 
 Optional `"fallback_upstreams"` list (`[{"provider":"secondary","base_url":"https://..."}]`) enables automatic canary-aware failover when the primary upstream is quarantined.
 Failover responses set `x-srx-sticky-hit: false`, sign the active provider in `x-srx-route-attestation`, mark `/readyz` as `"degraded":true`, and increment `srx_gateway_upstream_failovers_total`.
+Pre-response transport failures retry the next healthy fallback in the same request.
+Three consecutive transport failures passively quarantine a host and increment `srx_gateway_passive_quarantines_total` until a healthy canary probe restores it.
 Both `spawn_canary_scheduler` and `srx-gateway canary-once` probe the primary and every fallback target.
 
 Optional `"max_rpm"` on each tenant entry enforces a sliding 60-second burst limit before charging balance or claiming stream slots.
@@ -125,6 +127,7 @@ All `429 Too Many Requests` responses emit RFC 9110 `Retry-After`, `x-srx-limit-
 * `GET /metrics`: Zero-PII Prometheus `0.0.4` text endpoint reporting request counters, billed micros, active `pack` streams, quarantine gauge, and snapshot stats.
 * `GET /v1/models`: Authenticated proxy to upstream model listings (rejects cookies, enforces quarantine, returns `x-srx-upstream-provider` and `x-srx-zdr-assurance`).
 * `POST /v1/chat/completions` and `POST /v1/responses`: Blind-streaming inference endpoints with zero-buffering `text/event-stream` SSE passthrough, live `pack` stream slot holding, automatic mid-stream `metered` bill-on-disconnect settlement, `usage` + `cached_tokens` billing, signed `x-srx-route-attestation`, and optional `x-srx-work-class: off_peak_batch` (`0.35x` weight in `pack` mode; cached input weighted at `0.1x`).
+* `POST /v1/embeddings`: Authenticated OpenAI-compatible embeddings proxy without `prompt_cache_key` mutation, with prompt-token billing, active failover, and signed `x-srx-route-attestation`.
 * Wrong HTTP methods return `405 Method Not Allowed` with an `Allow` header.
 * `srx-gateway serve` stops cleanly on `SIGINT` and `SIGTERM`, flushes the billing snapshot, and aborts the canary scheduler task.
 

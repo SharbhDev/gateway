@@ -15,6 +15,7 @@ pub struct GatewayMetrics {
     pub requests_rate_limited_total: AtomicU64,
     pub requests_upstream_errors_total: AtomicU64,
     pub upstream_failovers_total: AtomicU64,
+    pub passive_quarantines_total: AtomicU64,
     pub metered_billed_micros_total: AtomicU64,
     pub pack_weighted_micros_total: AtomicU64,
     pub sse_disconnect_settlements_total: AtomicU64,
@@ -110,8 +111,14 @@ impl GatewayMetrics {
         write_counter(
             &mut out,
             "srx_gateway_upstream_failovers_total",
-            "Total requests routed to a healthy fallback upstream after primary quarantine.",
+            "Total requests routed to a healthy fallback upstream after primary quarantine or transport failure.",
             self.upstream_failovers_total.load(Ordering::Relaxed),
+        );
+        write_counter(
+            &mut out,
+            "srx_gateway_passive_quarantines_total",
+            "Total upstream hosts passively quarantined after consecutive transport failures.",
+            self.passive_quarantines_total.load(Ordering::Relaxed),
         );
         write_counter(
             &mut out,

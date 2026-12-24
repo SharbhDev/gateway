@@ -2523,3 +2523,344 @@ async fn tenant_burst_rpm_limiter_enforces_429_with_retry_after_without_charging
     let _ = gw_task.await;
     up_task.abort();
 }
+
+#[tokio::test]
+async fn active_failover_retries_on_dead_primary_and_trips_passive_circuit_breaker() {
+    use gateway::billing::{BurstRpmLimiter, PackCaps};
+    use gateway::server::{UpstreamTarget, serve_on_listener_with_shutdown};
+
+    // Bind and drop immediately so TCP connect fails with connection refused.
+    let dead_listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .unwrap_or_else(|e| panic!("bind dead primary: {e}"));
+    let dead_primary_addr = dead_listener
+        .local_addr()
+        .unwrap_or_else(|e| panic!("dead primary addr: {e}"));
+    drop(dead_listener);
+
+    let secondary_listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .unwrap_or_else(|e| panic!("bind secondary: {e}"));
+    let secondary_addr = secondary_listener
+        .local_addr()
+        .unwrap_or_else(|e| panic!("secondary addr: {e}"));
+    let secondary_task = tokio::spawn(async move {
+        while let Ok((mut tcp, _)) = secondary_listener.accept().await {
+            let mut buf = vec![0u8; 4096];
+            let _ = tcp.read(&mut buf).await;
+            let body = r#"{"id":"sec","choices":[{"message":{"content":"secondary-active-ok"}}],"usage":{"prompt_tokens":100,"completion_tokens":50}}"#;
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = tcp.write_all(resp.as_bytes()).await;
+        }
+    });
+
+    let sk = SigningKey::from_bytes(&[0x53u8; 32]);
+    let mut keys = BTreeMap::new();
+    keys.insert("gw-af".to_owned(), key_hex(&sk));
+    let mut tenants = TenantRegistry::new();
+    tenants.register_key(
+        "t-af",
+        "srx_gw_active_failover_tok",
+        GatewayMode::Metered,
+        RiskTier::Vetted,
+        "dpa-af",
+    );
+    let mut shards = UpstreamKeyShards::new();
+    shards.insert(RiskTier::Vetted, "upstream-af-key".to_owned());
+    let metered = MeteredLedger::new();
+    metered
+        .credit("t-af", 1_000_000)
+        .unwrap_or_else(|e| panic!("credit: {e}"));
+
+    let cfg = Arc::new(GatewayConfig {
+        upstream_base_url: format!("http://{dead_primary_addr}"),
+        upstream_provider: "primary".to_owned(),
+        fallback_upstreams: vec![UpstreamTarget {
+            provider: "secondary".to_owned(),
+            base_url: format!("http://{secondary_addr}"),
+        }],
+        signing_key_id: "gw-af".to_owned(),
+        signing_key: sk,
+        hmac_secret: Zeroizing::new(b"0123456789abcdef-active".to_vec()),
+        tenants,
+        key_shards: shards,
+        metered,
+        pack: PackLedger::new(PackCaps::default()),
+        health: HostHealthRegistry::new(),
+        metrics: Arc::new(GatewayMetrics::default()),
+        billing_state_path: None,
+        tls_server_config: None,
+        rpm_limiter: BurstRpmLimiter::new(),
+        in_price_per_mtok_micros: 300_000,
+        out_price_per_mtok_micros: 1_200_000,
+    });
+    let health = cfg.health.clone();
+
+    let gw_listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .unwrap_or_else(|e| panic!("bind gw: {e}"));
+    let gw_addr = gw_listener
+        .local_addr()
+        .unwrap_or_else(|e| panic!("gw addr: {e}"));
+    let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+    let gw_task = tokio::spawn(serve_on_listener_with_shutdown(gw_listener, cfg, async {
+        let _ = rx.await;
+    }));
+
+    let send_raw = |req: String| async move {
+        let mut s = tokio::net::TcpStream::connect(gw_addr)
+            .await
+            .unwrap_or_else(|e| panic!("connect gw: {e}"));
+        s.write_all(req.as_bytes())
+            .await
+            .unwrap_or_else(|e| panic!("write gw: {e}"));
+        let mut resp = String::new();
+        let _ = s.read_to_string(&mut resp).await;
+        resp
+    };
+    let post_chat = |req_id: &str| {
+        let body = r#"{"model":"m","messages":[{"role":"user","content":"hi"}]}"#;
+        format!(
+            "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer srx_gw_active_failover_tok\r\nContent-Type: application/json\r\nX-Request-Id: {req_id}\r\nIdempotency-Key: {req_id}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        )
+    };
+    let header_val = |resp: &str, name: &str| -> String {
+        resp.lines()
+            .find_map(|line| {
+                let (k, v) = line.split_once(':')?;
+                if k.eq_ignore_ascii_case(name) {
+                    Some(v.trim().to_owned())
+                } else {
+                    None
+                }
+            })
+            .unwrap_or_default()
+    };
+    let revoked = BTreeSet::new();
+
+    for (idx, req_id) in ["active-1", "active-2", "active-3"].iter().enumerate() {
+        let resp = send_raw(post_chat(req_id)).await;
+        assert!(resp.starts_with("HTTP/1.1 200 "), "{req_id}: {resp}");
+        assert!(resp.contains("secondary-active-ok"), "{req_id}: {resp}");
+        assert_eq!(header_val(&resp, "x-srx-upstream-provider"), "secondary");
+        assert_eq!(header_val(&resp, "x-srx-sticky-hit"), "false");
+        let att = verify_route_attestation_header(
+            &header_val(&resp, "x-srx-route-attestation"),
+            &keys,
+            &revoked,
+            Some(req_id),
+        )
+        .unwrap_or_else(|e| panic!("verify {req_id} att: {e}"));
+        assert_eq!(att.payload.upstream_provider, "secondary");
+
+        let expected_failures = u32::try_from(idx + 1).unwrap_or(0);
+        assert_eq!(health.consecutive_failures("primary"), expected_failures);
+        if expected_failures < gateway::canary::PASSIVE_FAILURE_THRESHOLD {
+            assert!(!health.is_quarantined("primary"));
+        } else {
+            assert!(health.is_quarantined("primary"));
+        }
+    }
+
+    let ready_deg =
+        send_raw("GET /readyz HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n".to_owned())
+            .await;
+    assert!(ready_deg.starts_with("HTTP/1.1 200 "), "{ready_deg}");
+    assert!(ready_deg.contains("\"degraded\":true"), "{ready_deg}");
+    assert!(
+        ready_deg.contains("\"upstream_provider\":\"secondary\""),
+        "{ready_deg}"
+    );
+
+    let metrics3 = send_raw(
+        "GET /metrics HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n".to_owned(),
+    )
+    .await;
+    assert!(
+        metrics3.contains("srx_gateway_upstream_failovers_total 3"),
+        "{metrics3}"
+    );
+    assert!(
+        metrics3.contains("srx_gateway_passive_quarantines_total 1"),
+        "{metrics3}"
+    );
+
+    let r4 = send_raw(post_chat("active-4")).await;
+    assert!(r4.starts_with("HTTP/1.1 200 "), "{r4}");
+    let metrics4 = send_raw(
+        "GET /metrics HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n".to_owned(),
+    )
+    .await;
+    assert!(
+        metrics4.contains("srx_gateway_upstream_failovers_total 4"),
+        "{metrics4}"
+    );
+    assert!(
+        metrics4.contains("srx_gateway_passive_quarantines_total 1"),
+        "{metrics4}"
+    );
+
+    let _ = tx.send(());
+    let _ = gw_task.await;
+    secondary_task.abort();
+}
+
+#[tokio::test]
+async fn embeddings_endpoint_proxies_without_cache_key_bills_and_signs_attestation() {
+    use gateway::billing::{BurstRpmLimiter, PackCaps};
+    use gateway::server::serve_on_listener_with_shutdown;
+    use std::sync::Mutex;
+
+    let captured = Arc::new(Mutex::new(String::new()));
+    let captured_srv = Arc::clone(&captured);
+    let up_listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .unwrap_or_else(|e| panic!("bind emb upstream: {e}"));
+    let up_addr = up_listener
+        .local_addr()
+        .unwrap_or_else(|e| panic!("emb addr: {e}"));
+    let up_task = tokio::spawn(async move {
+        if let Ok((mut tcp, _)) = up_listener.accept().await {
+            let mut buf = vec![0u8; 8192];
+            let n = tcp.read(&mut buf).await.unwrap_or(0);
+            if let Ok(mut guard) = captured_srv.lock() {
+                *guard = String::from_utf8_lossy(&buf[..n]).into_owned();
+            }
+            let body = r#"{"object":"list","data":[{"object":"embedding","index":0,"embedding":[0.1,0.2]}],"model":"text-embed-3","usage":{"prompt_tokens":1000,"total_tokens":1000}}"#;
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = tcp.write_all(resp.as_bytes()).await;
+        }
+    });
+
+    let sk = SigningKey::from_bytes(&[0x54u8; 32]);
+    let mut keys = BTreeMap::new();
+    keys.insert("gw-emb".to_owned(), key_hex(&sk));
+    let mut tenants = TenantRegistry::new();
+    tenants.register_key(
+        "t-emb",
+        "srx_gw_emb_tok",
+        GatewayMode::Metered,
+        RiskTier::Vetted,
+        "dpa-emb",
+    );
+    let mut shards = UpstreamKeyShards::new();
+    shards.insert(RiskTier::Vetted, "upstream-emb-key".to_owned());
+    let metered = MeteredLedger::new();
+    metered
+        .credit("t-emb", 100_000)
+        .unwrap_or_else(|e| panic!("credit: {e}"));
+    let metered_check = metered.clone();
+
+    let cfg = Arc::new(GatewayConfig {
+        upstream_base_url: format!("http://{up_addr}"),
+        upstream_provider: "primary".to_owned(),
+        fallback_upstreams: Vec::new(),
+        signing_key_id: "gw-emb".to_owned(),
+        signing_key: sk,
+        hmac_secret: Zeroizing::new(b"0123456789abcdef-emb".to_vec()),
+        tenants,
+        key_shards: shards,
+        metered,
+        pack: PackLedger::new(PackCaps::default()),
+        health: HostHealthRegistry::new(),
+        metrics: Arc::new(GatewayMetrics::default()),
+        billing_state_path: None,
+        tls_server_config: None,
+        rpm_limiter: BurstRpmLimiter::new(),
+        in_price_per_mtok_micros: 1_000_000,
+        out_price_per_mtok_micros: 2_000_000,
+    });
+
+    let gw_listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .unwrap_or_else(|e| panic!("bind gw: {e}"));
+    let gw_addr = gw_listener
+        .local_addr()
+        .unwrap_or_else(|e| panic!("gw addr: {e}"));
+    let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+    let gw_task = tokio::spawn(serve_on_listener_with_shutdown(gw_listener, cfg, async {
+        let _ = rx.await;
+    }));
+
+    let send_raw = |req: String| async move {
+        let mut s = tokio::net::TcpStream::connect(gw_addr)
+            .await
+            .unwrap_or_else(|e| panic!("connect gw: {e}"));
+        s.write_all(req.as_bytes())
+            .await
+            .unwrap_or_else(|e| panic!("write gw: {e}"));
+        let mut resp = String::new();
+        let _ = s.read_to_string(&mut resp).await;
+        resp
+    };
+    let header_val = |resp: &str, name: &str| -> String {
+        resp.lines()
+            .find_map(|line| {
+                let (k, v) = line.split_once(':')?;
+                if k.eq_ignore_ascii_case(name) {
+                    Some(v.trim().to_owned())
+                } else {
+                    None
+                }
+            })
+            .unwrap_or_default()
+    };
+
+    let emb_get = send_raw(
+        "GET /v1/embeddings HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n".to_owned(),
+    )
+    .await;
+    assert!(emb_get.starts_with("HTTP/1.1 405 "), "{emb_get}");
+    assert!(emb_get.to_ascii_lowercase().contains("allow: post"));
+
+    let sample_input = "hello sharbh ".repeat(120);
+    let emb_body = serde_json::json!({
+        "model": "text-embed-3",
+        "input": sample_input,
+    })
+    .to_string();
+    let emb_req = format!(
+        "POST /v1/embeddings HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer srx_gw_emb_tok\r\nContent-Type: application/json\r\nX-Request-Id: emb-1\r\nIdempotency-Key: emb-1\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{emb_body}",
+        emb_body.len()
+    );
+    let resp = send_raw(emb_req).await;
+    assert!(resp.starts_with("HTTP/1.1 200 "), "{resp}");
+    assert_eq!(header_val(&resp, "x-srx-cost-micros"), "1000");
+
+    let upstream_req = captured.lock().map(|g| g.clone()).unwrap_or_default();
+    assert!(
+        upstream_req.starts_with("POST /v1/embeddings "),
+        "{upstream_req}"
+    );
+    assert!(
+        !upstream_req.contains("\"prompt_cache_key\""),
+        "embeddings must not include prompt_cache_key: {upstream_req}"
+    );
+
+    let att = verify_route_attestation_header(
+        &header_val(&resp, "x-srx-route-attestation"),
+        &keys,
+        &BTreeSet::new(),
+        Some("emb-1"),
+    )
+    .unwrap_or_else(|e| panic!("verify emb att: {e}"));
+    assert_eq!(att.payload.request_id, "emb-1");
+    assert_eq!(att.payload.model_id, "text-embed-3");
+    assert_eq!(att.payload.upstream_provider, "primary");
+    assert_eq!(att.payload.cost_micros, 1_000);
+    assert_eq!(att.payload.cache_hit_tokens, 0);
+
+    let (_, remaining_bal, _) = metered_check.snapshot_stats();
+    assert_eq!(remaining_bal, 99_000);
+
+    let _ = tx.send(());
+    let _ = gw_task.await;
+    up_task.abort();
+}

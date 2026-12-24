@@ -86,6 +86,25 @@ impl GatewayConfig {
         None
     }
 
+    /// Returns all currently non-quarantined upstream targets in failover priority order:
+    /// `(provider, base_url, sticky_hit)`.
+    pub fn healthy_upstream_candidates(&self) -> Vec<(&str, &str, bool)> {
+        let mut out = Vec::with_capacity(1 + self.fallback_upstreams.len());
+        if !self.health.is_quarantined(&self.upstream_provider) {
+            out.push((
+                self.upstream_provider.as_str(),
+                self.upstream_base_url.as_str(),
+                true,
+            ));
+        }
+        for target in &self.fallback_upstreams {
+            if !self.health.is_quarantined(&target.provider) {
+                out.push((target.provider.as_str(), target.base_url.as_str(), false));
+            }
+        }
+        out
+    }
+
     /// Atomically persists the billing snapshot when `billing_state_path` is configured.
     pub fn persist_billing_snapshot(&self) {
         let Some(ref path) = self.billing_state_path else {
@@ -398,9 +417,9 @@ fn parse_upstream_url(raw: &str) -> Result<(bool, String, u16, String), String> 
     Ok((is_tls, host, port, prefix.to_owned()))
 }
 
-fn inject_prompt_cache_key(body: &[u8], cache_key: &str) -> (Vec<u8>, String, u64, u64) {
+fn inject_prompt_cache_key(body: &[u8], cache_key: &str) -> (Bytes, String, u64, u64) {
     let Ok(mut val) = serde_json::from_slice::<serde_json::Value>(body) else {
-        return (body.to_vec(), "unknown".to_owned(), 256, 256);
+        return (Bytes::copy_from_slice(body), "unknown".to_owned(), 256, 256);
     };
     let model = val
         .get("model")
@@ -421,7 +440,20 @@ fn inject_prompt_cache_key(body: &[u8], cache_key: &str) -> (Vec<u8>, String, u6
         );
     }
     let out = serde_json::to_vec(&val).unwrap_or_else(|_| body.to_vec());
-    (out, model, prefill_est, max_out)
+    (Bytes::from(out), model, prefill_est, max_out)
+}
+
+fn prepare_embeddings_body(body: Bytes) -> (Bytes, String, u64, u64) {
+    let Ok(val) = serde_json::from_slice::<serde_json::Value>(&body) else {
+        return (body, "unknown".to_owned(), 256, 0);
+    };
+    let model = val
+        .get("model")
+        .and_then(|m| m.as_str())
+        .unwrap_or("unknown")
+        .to_owned();
+    let prefill_est = u64::try_from(body.len()).unwrap_or(1).max(1);
+    (body, model, prefill_est, 0)
 }
 
 async fn handle_request(
@@ -526,18 +558,17 @@ async fn handle_request(
                 "cookies rejected on api origin",
             ));
         }
-        let Some((sel_provider, sel_base_url, sticky_hit)) = cfg
-            .select_healthy_upstream()
+        let candidates: Vec<(String, String, bool)> = cfg
+            .healthy_upstream_candidates()
+            .into_iter()
             .map(|(p, u, s)| (p.to_owned(), u.to_owned(), s))
-        else {
+            .collect();
+        if candidates.is_empty() {
             cfg.metrics.inc(&cfg.metrics.requests_upstream_errors_total);
             return Ok(json_error(
                 StatusCode::SERVICE_UNAVAILABLE,
                 "upstream provider quarantined by canary probe",
             ));
-        };
-        if !sticky_hit {
-            cfg.metrics.inc(&cfg.metrics.upstream_failovers_total);
         }
         let bearer = req
             .headers()
@@ -566,51 +597,69 @@ async fn handle_request(
             .filter(|s| !s.is_empty() && s.len() <= 128)
             .map(str::to_owned)
             .unwrap_or_else(next_request_id);
-        match send_upstream_request(
-            &sel_base_url,
-            "GET",
-            "/v1/models",
-            &upstream_key,
-            None,
-            &request_id,
-        )
-        .await
-        {
-            Ok((status, content_type, resp_bytes)) => {
-                let body = Full::new(resp_bytes).map_err(|n| match n {}).boxed();
-                return Ok(Response::builder()
-                    .status(status)
-                    .header(CONTENT_TYPE, content_type)
-                    .header("x-srx-upstream-provider", &sel_provider)
-                    .header(
-                        "x-srx-sticky-hit",
-                        if sticky_hit { "true" } else { "false" },
-                    )
-                    .header("x-srx-zdr-assurance", "contractual_dpa_pinned")
-                    .body(body)
-                    .unwrap_or_else(|_| {
-                        Response::new(Full::new(Bytes::new()).map_err(|n| match n {}).boxed())
-                    }));
-            }
-            Err(UpstreamPostError::BeforeResponse(msg)) => {
-                cfg.metrics.inc(&cfg.metrics.requests_upstream_errors_total);
-                return Ok(json_error(StatusCode::BAD_GATEWAY, &msg));
-            }
-            Err(UpstreamPostError::BodyInterrupted) => {
-                cfg.metrics.inc(&cfg.metrics.requests_upstream_errors_total);
-                return Ok(json_error(
-                    StatusCode::BAD_GATEWAY,
-                    "upstream stream interrupted",
-                ));
+        let mut last_before_err: Option<String> = None;
+        for (cand_provider, cand_base_url, cand_sticky) in candidates {
+            match send_upstream_request(
+                &cand_base_url,
+                "GET",
+                "/v1/models",
+                &upstream_key,
+                None,
+                &request_id,
+            )
+            .await
+            {
+                Ok((status, content_type, resp_bytes)) => {
+                    cfg.health.record_connect_success(&cand_provider);
+                    if !cand_sticky {
+                        cfg.metrics.inc(&cfg.metrics.upstream_failovers_total);
+                    }
+                    let body = Full::new(resp_bytes).map_err(|n| match n {}).boxed();
+                    return Ok(Response::builder()
+                        .status(status)
+                        .header(CONTENT_TYPE, content_type)
+                        .header("x-srx-upstream-provider", &cand_provider)
+                        .header(
+                            "x-srx-sticky-hit",
+                            if cand_sticky { "true" } else { "false" },
+                        )
+                        .header("x-srx-zdr-assurance", "contractual_dpa_pinned")
+                        .body(body)
+                        .unwrap_or_else(|_| {
+                            Response::new(Full::new(Bytes::new()).map_err(|n| match n {}).boxed())
+                        }));
+                }
+                Err(UpstreamPostError::BeforeResponse(msg)) => {
+                    if cfg.health.record_connect_failure(&cand_provider) {
+                        cfg.metrics.inc(&cfg.metrics.passive_quarantines_total);
+                    }
+                    last_before_err = Some(msg);
+                }
+                Err(UpstreamPostError::BodyInterrupted) => {
+                    cfg.metrics.inc(&cfg.metrics.requests_upstream_errors_total);
+                    return Ok(json_error(
+                        StatusCode::BAD_GATEWAY,
+                        "upstream stream interrupted",
+                    ));
+                }
             }
         }
+        cfg.metrics.inc(&cfg.metrics.requests_upstream_errors_total);
+        return Ok(json_error(
+            StatusCode::BAD_GATEWAY,
+            &last_before_err.unwrap_or_else(|| "upstream connect failed".to_owned()),
+        ));
     }
-    if !matches!(path.as_str(), "/v1/chat/completions" | "/v1/responses") {
+    if !matches!(
+        path.as_str(),
+        "/v1/chat/completions" | "/v1/responses" | "/v1/embeddings"
+    ) {
         return Ok(json_error(StatusCode::NOT_FOUND, "unsupported route"));
     }
     if method != Method::POST {
         return Ok(method_not_allowed("POST"));
     }
+    let is_embeddings = path == "/v1/embeddings";
     cfg.metrics.inc(&cfg.metrics.requests_total);
     if req.headers().contains_key(COOKIE) {
         return Ok(json_error(
@@ -618,18 +667,17 @@ async fn handle_request(
             "cookies rejected on api origin",
         ));
     }
-    let Some((sel_provider, sel_base_url, sticky_hit)) = cfg
-        .select_healthy_upstream()
+    let candidates: Vec<(String, String, bool)> = cfg
+        .healthy_upstream_candidates()
+        .into_iter()
         .map(|(p, u, s)| (p.to_owned(), u.to_owned(), s))
-    else {
+        .collect();
+    if candidates.is_empty() {
         cfg.metrics.inc(&cfg.metrics.requests_upstream_errors_total);
         return Ok(json_error(
             StatusCode::SERVICE_UNAVAILABLE,
             "upstream provider quarantined by canary probe",
         ));
-    };
-    if !sticky_hit {
-        cfg.metrics.inc(&cfg.metrics.upstream_failovers_total);
     }
 
     let bearer = req
@@ -693,8 +741,12 @@ async fn handle_request(
         }
     };
 
-    let cache_key = derive_prompt_cache_key(&cfg.hmac_secret, &tenant.tenant_id, &path);
-    let (fwd_body, model_id, prefill_est, max_out) = inject_prompt_cache_key(&raw_body, &cache_key);
+    let (fwd_body, model_id, prefill_est, max_out) = if is_embeddings {
+        prepare_embeddings_body(raw_body)
+    } else {
+        let cache_key = derive_prompt_cache_key(&cfg.hmac_secret, &tenant.tenant_id, &path);
+        inject_prompt_cache_key(&raw_body, &cache_key)
+    };
     let worst_case = estimate_worst_case_micros(
         prefill_est,
         cfg.in_price_per_mtok_micros,
@@ -802,40 +854,60 @@ async fn handle_request(
         },
     };
 
-    let up_resp = match send_upstream_head(
-        &sel_base_url,
-        "POST",
-        &path,
-        &upstream_key,
-        Some(fwd_body),
-        &request_id,
-    )
-    .await
-    {
-        Ok(resp) => resp,
-        Err(UpstreamPostError::BeforeResponse(msg)) => {
-            cfg.metrics.inc(&cfg.metrics.requests_upstream_errors_total);
-            if tenant.mode == GatewayMode::Metered {
-                let _ = cfg.metered.settle(&idem_key, 0);
-            }
-            return Ok(json_error(StatusCode::BAD_GATEWAY, &msg));
-        }
-        Err(UpstreamPostError::BodyInterrupted) => {
-            cfg.metrics.inc(&cfg.metrics.requests_upstream_errors_total);
-            if tenant.mode == GatewayMode::Metered {
-                let prefill_cost =
-                    estimate_worst_case_micros(prefill_est, cfg.in_price_per_mtok_micros, 0, 0);
-                if let Ok((charged, _)) = cfg.metered.settle(&idem_key, prefill_cost) {
-                    cfg.metrics
-                        .add(&cfg.metrics.metered_billed_micros_total, charged);
-                    cfg.persist_billing_snapshot();
+    let mut chosen: Option<(String, bool, Response<Incoming>)> = None;
+    let mut last_before_err: Option<String> = None;
+    for (cand_provider, cand_base_url, cand_sticky) in candidates {
+        match send_upstream_head(
+            &cand_base_url,
+            "POST",
+            &path,
+            &upstream_key,
+            Some(fwd_body.clone()),
+            &request_id,
+        )
+        .await
+        {
+            Ok(resp) => {
+                cfg.health.record_connect_success(&cand_provider);
+                if !cand_sticky {
+                    cfg.metrics.inc(&cfg.metrics.upstream_failovers_total);
                 }
+                chosen = Some((cand_provider, cand_sticky, resp));
+                break;
             }
-            return Ok(json_error(
-                StatusCode::BAD_GATEWAY,
-                "upstream stream interrupted",
-            ));
+            Err(UpstreamPostError::BeforeResponse(msg)) => {
+                if cfg.health.record_connect_failure(&cand_provider) {
+                    cfg.metrics.inc(&cfg.metrics.passive_quarantines_total);
+                }
+                last_before_err = Some(msg);
+            }
+            Err(UpstreamPostError::BodyInterrupted) => {
+                cfg.metrics.inc(&cfg.metrics.requests_upstream_errors_total);
+                if tenant.mode == GatewayMode::Metered {
+                    let prefill_cost =
+                        estimate_worst_case_micros(prefill_est, cfg.in_price_per_mtok_micros, 0, 0);
+                    if let Ok((charged, _)) = cfg.metered.settle(&idem_key, prefill_cost) {
+                        cfg.metrics
+                            .add(&cfg.metrics.metered_billed_micros_total, charged);
+                        cfg.persist_billing_snapshot();
+                    }
+                }
+                return Ok(json_error(
+                    StatusCode::BAD_GATEWAY,
+                    "upstream stream interrupted",
+                ));
+            }
         }
+    }
+    let Some((sel_provider, sticky_hit, up_resp)) = chosen else {
+        cfg.metrics.inc(&cfg.metrics.requests_upstream_errors_total);
+        if tenant.mode == GatewayMode::Metered {
+            let _ = cfg.metered.settle(&idem_key, 0);
+        }
+        return Ok(json_error(
+            StatusCode::BAD_GATEWAY,
+            &last_before_err.unwrap_or_else(|| "upstream connect failed".to_owned()),
+        ));
     };
     let status = up_resp.status();
     let content_type = up_resp
@@ -923,11 +995,12 @@ async fn handle_request(
     };
 
     let (in_tok, out_tok, cached_tok) = extract_usage_tokens(&resp_bytes).unwrap_or_else(|| {
-        (
-            prefill_est,
-            u64::try_from(resp_bytes.len() / 4).unwrap_or(1).max(1),
-            0,
-        )
+        let est_out = if is_embeddings {
+            0
+        } else {
+            u64::try_from(resp_bytes.len() / 4).unwrap_or(1).max(1)
+        };
+        (prefill_est, est_out, 0)
     });
     let uncached_in_tok = in_tok.saturating_sub(cached_tok);
     let cached_in_cost = estimate_worst_case_micros(cached_tok, cfg.in_price_per_mtok_micros, 0, 0);
@@ -1019,7 +1092,7 @@ async fn post_upstream_json(
         "POST",
         path,
         api_key,
-        Some(body),
+        Some(Bytes::from(body)),
         request_id,
     )
     .await
@@ -1030,7 +1103,7 @@ async fn send_upstream_request(
     method: &str,
     path: &str,
     api_key: &str,
-    body: Option<Vec<u8>>,
+    body: Option<Bytes>,
     request_id: &str,
 ) -> Result<(StatusCode, String, Bytes), UpstreamPostError> {
     let up_resp =
@@ -1056,7 +1129,7 @@ async fn send_upstream_head(
     method: &str,
     path: &str,
     api_key: &str,
-    body: Option<Vec<u8>>,
+    body: Option<Bytes>,
     request_id: &str,
 ) -> Result<Response<Incoming>, UpstreamPostError> {
     let (is_tls, up_host, up_port, up_prefix) =
@@ -1138,11 +1211,9 @@ async fn send_upstream_head(
             .header(CONTENT_TYPE, "application/json")
             .header(CONTENT_LENGTH, payload_bytes.len());
     }
-    let req = builder
-        .body(Full::new(Bytes::from(payload_bytes)))
-        .map_err(|_| {
-            UpstreamPostError::BeforeResponse("build upstream request failed".to_owned())
-        })?;
+    let req = builder.body(Full::new(payload_bytes)).map_err(|_| {
+        UpstreamPostError::BeforeResponse("build upstream request failed".to_owned())
+    })?;
 
     let up_resp = tokio::time::timeout(UPSTREAM_TIMEOUT, sender.send_request(req))
         .await

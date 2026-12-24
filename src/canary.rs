@@ -10,6 +10,9 @@ const fn default_canary_interval_secs() -> u64 {
     300
 }
 
+/// Consecutive pre-response transport failures required to passively quarantine a host.
+pub const PASSIVE_FAILURE_THRESHOLD: u32 = 3;
+
 /// Health verdict returned after evaluating a deterministic canary probe.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -129,6 +132,7 @@ pub fn evaluate_canary_response(
 pub struct HostHealthRegistry {
     quarantined: Arc<Mutex<BTreeSet<String>>>,
     last_records: Arc<Mutex<BTreeMap<String, CanaryProbeRecord>>>,
+    consecutive_failures: Arc<Mutex<BTreeMap<String, u32>>>,
 }
 
 impl HostHealthRegistry {
@@ -143,6 +147,9 @@ impl HostHealthRegistry {
             match record.verdict {
                 CanaryProbeVerdict::Healthy => {
                     set.remove(&record.upstream_provider);
+                    if let Ok(mut counts) = self.consecutive_failures.lock() {
+                        counts.remove(&record.upstream_provider);
+                    }
                 }
                 CanaryProbeVerdict::QuantizationDegraded
                 | CanaryProbeVerdict::FormatCorrupted
@@ -154,6 +161,40 @@ impl HostHealthRegistry {
         if let Ok(mut map) = self.last_records.lock() {
             map.insert(record.upstream_provider.clone(), record.clone());
         }
+    }
+
+    /// Records a pre-response transport failure for `provider`.
+    /// Returns `true` only when this failure transitions `provider` into quarantine.
+    pub fn record_connect_failure(&self, provider: &str) -> bool {
+        let new_count = if let Ok(mut counts) = self.consecutive_failures.lock() {
+            let entry = counts.entry(provider.to_owned()).or_insert(0);
+            *entry = entry.saturating_add(1);
+            *entry
+        } else {
+            return false;
+        };
+        if new_count >= PASSIVE_FAILURE_THRESHOLD
+            && let Ok(mut set) = self.quarantined.lock()
+        {
+            return set.insert(provider.to_owned());
+        }
+        false
+    }
+
+    /// Clears consecutive pre-response transport failures after a successful upstream response.
+    pub fn record_connect_success(&self, provider: &str) {
+        if let Ok(mut counts) = self.consecutive_failures.lock() {
+            counts.remove(provider);
+        }
+    }
+
+    /// Returns the consecutive pre-response transport failure count for `provider`.
+    pub fn consecutive_failures(&self, provider: &str) -> u32 {
+        self.consecutive_failures
+            .lock()
+            .ok()
+            .and_then(|map| map.get(provider).copied())
+            .unwrap_or(0)
     }
 
     /// Returns `true` when `provider` is currently quarantined.
