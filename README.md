@@ -113,6 +113,10 @@ Optional `"canary"` block in `gateway.json` enables periodic background probing 
 
 Optional `"fallback_upstreams"` list (`[{"provider":"secondary","base_url":"https://..."}]`) enables automatic canary-aware failover when the primary upstream is quarantined.
 Failover responses set `x-srx-sticky-hit: false`, sign the active provider in `x-srx-route-attestation`, mark `/readyz` as `"degraded":true`, and increment `srx_gateway_upstream_failovers_total`.
+Both `spawn_canary_scheduler` and `srx-gateway canary-once` probe the primary and every fallback target.
+
+Optional `"max_rpm"` on each tenant entry enforces a sliding 60-second burst limit before charging balance or claiming stream slots.
+All `429 Too Many Requests` responses emit RFC 9110 `Retry-After`, `x-srx-limit-kind`, `x-srx-quota-state: red`, and `x-srx-quota-reset-at`.
 
 ## Routes and Shutdown
 

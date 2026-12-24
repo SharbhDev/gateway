@@ -1,6 +1,8 @@
 //! Fail-closed self-host JSON configuration loader and secret-env resolver for `srx-gateway`.
 
-use crate::billing::{GatewayMode, MeteredLedger, PackCaps, PackLedger, load_billing_snapshot};
+use crate::billing::{
+    BurstRpmLimiter, GatewayMode, MeteredLedger, PackCaps, PackLedger, load_billing_snapshot,
+};
 use crate::canary::{CanaryScheduleConfig, HostHealthRegistry};
 use crate::metrics::GatewayMetrics;
 use crate::privacy::{RiskTier, TenantRegistry, UpstreamKeyShards};
@@ -103,6 +105,8 @@ pub struct TenantFileEntry {
     pub zdr_contract_id: String,
     #[serde(default)]
     pub initial_credit_micros: u64,
+    #[serde(default)]
+    pub max_rpm: Option<u32>,
 }
 
 fn check_no_symlink(path: &Path) -> Result<fs::Metadata, GatewayConfigError> {
@@ -464,6 +468,12 @@ where
                 });
             }
         }
+        if entry.max_rpm == Some(0) {
+            return Err(GatewayConfigError::InvalidConfig {
+                detail: format!("tenant '{}' max_rpm must be >= 1", entry.tenant_id),
+            });
+        }
+        tenants.set_tenant_max_rpm(&entry.tenant_id, entry.max_rpm);
         if entry.mode == GatewayMode::Metered
             && entry.initial_credit_micros > 0
             && !restored_metered_ids.contains(&entry.tenant_id)
@@ -542,6 +552,7 @@ where
         metrics: Arc::new(GatewayMetrics::default()),
         billing_state_path,
         tls_server_config,
+        rpm_limiter: BurstRpmLimiter::new(),
         in_price_per_mtok_micros: file_cfg.in_price_per_mtok_micros,
         out_price_per_mtok_micros: file_cfg.out_price_per_mtok_micros,
     };

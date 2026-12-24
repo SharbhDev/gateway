@@ -27,6 +27,7 @@ pub struct TenantRecord {
     pub mode: GatewayMode,
     pub risk_tier: RiskTier,
     pub zdr_contract_id: String,
+    pub max_rpm: Option<u32>,
 }
 
 /// In-memory tenant authenticator using constant-time SHA-256 comparisons.
@@ -69,7 +70,17 @@ impl TenantRegistry {
             mode,
             risk_tier,
             zdr_contract_id: zdr_contract_id.to_owned(),
+            max_rpm: None,
         });
+    }
+
+    /// Sets an optional per-tenant burst RPM cap for registered records matching `tenant_id`.
+    pub fn set_tenant_max_rpm(&mut self, tenant_id: &str, max_rpm: Option<u32>) {
+        for record in &mut self.tenants {
+            if record.tenant_id == tenant_id {
+                record.max_rpm = max_rpm;
+            }
+        }
     }
 
     /// Verifies a `srx_gw_*` bearer token in constant time across registered tenants.

@@ -4,9 +4,9 @@ use crate::attestation::{
     RouteAttestationPayload, encode_route_attestation_header, sign_route_attestation,
 };
 use crate::billing::{
-    BillingError, GatewayMode, MeteredLedger, PackLedger, PackWorkClass, QuotaBackpressureState,
-    QuotaWindowKind, StreamSlotGuard, estimate_worst_case_micros, save_billing_snapshot_atomic,
-    weighted_pack_micros,
+    BillingError, BurstRpmLimiter, GatewayMode, MeteredLedger, PackLedger, PackWorkClass,
+    QuotaBackpressureState, QuotaWindowKind, StreamSlotGuard, estimate_worst_case_micros,
+    save_billing_snapshot_atomic, weighted_pack_micros,
 };
 use crate::canary::{
     CanaryProbeRecord, CanaryProbeSpec, CanaryProbeVerdict, CanaryScheduleConfig,
@@ -20,7 +20,7 @@ use http_body_util::combinators::BoxBody;
 use http_body_util::{BodyExt, Full, Limited};
 use hyper::body::{Body, Frame, Incoming, SizeHint};
 use hyper::header::{
-    ALLOW, AUTHORIZATION, CACHE_CONTROL, CONTENT_LENGTH, CONTENT_TYPE, COOKIE, HOST,
+    ALLOW, AUTHORIZATION, CACHE_CONTROL, CONTENT_LENGTH, CONTENT_TYPE, COOKIE, HOST, RETRY_AFTER,
 };
 use hyper::service::service_fn;
 use hyper::{Method, Request, Response, StatusCode};
@@ -66,6 +66,7 @@ pub struct GatewayConfig {
     pub metrics: Arc<GatewayMetrics>,
     pub billing_state_path: Option<PathBuf>,
     pub tls_server_config: Option<Arc<rustls::ServerConfig>>,
+    pub rpm_limiter: BurstRpmLimiter,
     pub in_price_per_mtok_micros: u64,
     pub out_price_per_mtok_micros: u64,
 }
@@ -276,6 +277,34 @@ fn json_error(status: StatusCode, msg: &str) -> Response<RespBody> {
     Response::builder()
         .status(status)
         .header(CONTENT_TYPE, "application/json")
+        .body(body)
+        .unwrap_or_else(|_| Response::new(Full::new(Bytes::new()).map_err(|n| match n {}).boxed()))
+}
+
+fn json_rate_limited(
+    msg: &str,
+    limit_kind: QuotaWindowKind,
+    reset_at_secs: i64,
+    now_secs: i64,
+) -> Response<RespBody> {
+    let retry_after = reset_at_secs.saturating_sub(now_secs).max(1);
+    let payload = format!(
+        r#"{{"error":{{"message":"{}"}}}}"#,
+        msg.replace('"', "\\\"")
+    );
+    let body = Full::new(Bytes::from(payload))
+        .map_err(|never| match never {})
+        .boxed();
+    Response::builder()
+        .status(StatusCode::TOO_MANY_REQUESTS)
+        .header(CONTENT_TYPE, "application/json")
+        .header(RETRY_AFTER, retry_after.to_string())
+        .header("x-srx-limit-kind", limit_kind.as_header_str())
+        .header(
+            "x-srx-quota-state",
+            QuotaBackpressureState::Red.as_header_str(),
+        )
+        .header("x-srx-quota-reset-at", reset_at_secs.to_string())
         .body(body)
         .unwrap_or_else(|_| Response::new(Full::new(Bytes::new()).map_err(|n| match n {}).boxed()))
 }
@@ -673,6 +702,19 @@ async fn handle_request(
         cfg.out_price_per_mtok_micros,
     );
     let now = now_utc_secs();
+    if let Some(max_rpm) = tenant.max_rpm
+        && let Err(reset_at) = cfg
+            .rpm_limiter
+            .check_and_record(&tenant.tenant_id, max_rpm, now)
+    {
+        cfg.metrics.inc(&cfg.metrics.requests_rate_limited_total);
+        return Ok(json_rate_limited(
+            "tenant burst RPM limit exceeded",
+            QuotaWindowKind::Burst,
+            reset_at,
+            now,
+        ));
+    }
 
     let mut _pack_guard = None;
     let (quota_state, limit_kind, mut quota_remaining, quota_reset_at) = match tenant.mode {
@@ -732,16 +774,23 @@ async fn handle_request(
             }
             Err(BillingError::PackStreamLimitExceeded { .. }) => {
                 cfg.metrics.inc(&cfg.metrics.requests_rate_limited_total);
-                return Ok(json_error(
-                    StatusCode::TOO_MANY_REQUESTS,
+                return Ok(json_rate_limited(
                     "pack concurrent stream cap reached",
+                    QuotaWindowKind::Burst,
+                    now.saturating_add(5),
+                    now,
                 ));
             }
-            Err(BillingError::PackQuotaExhausted { .. }) => {
+            Err(BillingError::PackQuotaExhausted {
+                window,
+                reset_at_secs,
+            }) => {
                 cfg.metrics.inc(&cfg.metrics.requests_rate_limited_total);
-                return Ok(json_error(
-                    StatusCode::TOO_MANY_REQUESTS,
+                return Ok(json_rate_limited(
                     "pack rolling quota exhausted",
+                    window,
+                    reset_at_secs,
+                    now,
                 ));
             }
             Err(e) => {
@@ -1102,14 +1151,15 @@ async fn send_upstream_head(
     Ok(up_resp)
 }
 
-/// Runs one deterministic temperature-0 canary probe and updates `cfg.health`.
-pub async fn run_canary_probe_once(
+async fn run_canary_probe_for_target(
     cfg: &GatewayConfig,
     schedule: &CanaryScheduleConfig,
+    provider: &str,
+    base_url: &str,
 ) -> CanaryProbeRecord {
     let checked = now_utc_secs();
     let failed_record = |verdict: CanaryProbeVerdict| CanaryProbeRecord {
-        upstream_provider: cfg.upstream_provider.clone(),
+        upstream_provider: provider.to_owned(),
         model_id: schedule.model_id.clone(),
         probe_id: schedule.probe_id.clone(),
         verdict,
@@ -1131,7 +1181,7 @@ pub async fn run_canary_probe_once(
     let body_bytes = serde_json::to_vec(&body).unwrap_or_default();
     let request_id = format!("canary_{}", next_request_id());
     let (status, _ct, resp_bytes) = match post_upstream_json(
-        &cfg.upstream_base_url,
+        base_url,
         "/v1/chat/completions",
         api_key,
         body_bytes,
@@ -1158,7 +1208,7 @@ pub async fn run_canary_probe_once(
     };
     let spec = CanaryProbeSpec {
         probe_id: schedule.probe_id.clone(),
-        upstream_provider: cfg.upstream_provider.clone(),
+        upstream_provider: provider.to_owned(),
         model_id: schedule.model_id.clone(),
         required_json_keys: schedule.required_json_keys.clone(),
         expected_canonical_sha256: schedule.expected_canonical_sha256.clone(),
@@ -1168,7 +1218,44 @@ pub async fn run_canary_probe_once(
     record
 }
 
-/// Spawns a periodic background task running temperature-0 canary probes immediately and on interval.
+/// Runs one deterministic temperature-0 canary probe against the primary upstream and updates `cfg.health`.
+pub async fn run_canary_probe_once(
+    cfg: &GatewayConfig,
+    schedule: &CanaryScheduleConfig,
+) -> CanaryProbeRecord {
+    run_canary_probe_for_target(
+        cfg,
+        schedule,
+        &cfg.upstream_provider,
+        &cfg.upstream_base_url,
+    )
+    .await
+}
+
+/// Probes the primary upstream and every configured fallback target, updating `cfg.health`.
+pub async fn run_canary_probes_all(
+    cfg: &GatewayConfig,
+    schedule: &CanaryScheduleConfig,
+) -> Vec<CanaryProbeRecord> {
+    let mut records = Vec::with_capacity(1 + cfg.fallback_upstreams.len());
+    records.push(
+        run_canary_probe_for_target(
+            cfg,
+            schedule,
+            &cfg.upstream_provider,
+            &cfg.upstream_base_url,
+        )
+        .await,
+    );
+    for target in &cfg.fallback_upstreams {
+        records.push(
+            run_canary_probe_for_target(cfg, schedule, &target.provider, &target.base_url).await,
+        );
+    }
+    records
+}
+
+/// Spawns a periodic background task running temperature-0 canary probes across all upstreams.
 pub fn spawn_canary_scheduler(
     cfg: Arc<GatewayConfig>,
     schedule: CanaryScheduleConfig,
@@ -1178,7 +1265,7 @@ pub fn spawn_canary_scheduler(
         let mut ticker = tokio::time::interval(period);
         loop {
             ticker.tick().await;
-            let _ = run_canary_probe_once(&cfg, &schedule).await;
+            let _ = run_canary_probes_all(&cfg, &schedule).await;
         }
     })
 }

@@ -764,3 +764,51 @@ pub fn load_billing_snapshot(path: &Path) -> Result<Option<BillingLedgerSnapshot
     }
     Ok(Some(snapshot))
 }
+
+/// Sliding 60-second per-tenant burst RPM limiter protecting upstream capacity.
+#[derive(Debug, Clone, Default)]
+pub struct BurstRpmLimiter {
+    inner: Arc<Mutex<BTreeMap<String, VecDeque<i64>>>>,
+}
+
+impl BurstRpmLimiter {
+    /// Creates an empty burst RPM limiter.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Records one request for `tenant_id` if under `max_rpm` inside the rolling 60s window.
+    /// Returns `Err(reset_at_secs)` when the limit is reached or the internal lock is poisoned.
+    pub fn check_and_record(
+        &self,
+        tenant_id: &str,
+        max_rpm: u32,
+        now_secs: i64,
+    ) -> Result<(), i64> {
+        if max_rpm == 0 {
+            return Err(now_secs.saturating_add(WINDOW_BURST_SECS));
+        }
+        let Ok(mut map) = self.inner.lock() else {
+            return Err(now_secs.saturating_add(WINDOW_BURST_SECS));
+        };
+        let queue = map.entry(tenant_id.to_owned()).or_default();
+        let cutoff = now_secs.saturating_sub(WINDOW_BURST_SECS);
+        while let Some(&oldest) = queue.front() {
+            if oldest <= cutoff {
+                queue.pop_front();
+            } else {
+                break;
+            }
+        }
+        if queue.len() >= max_rpm as usize {
+            let reset_at = queue
+                .front()
+                .copied()
+                .unwrap_or(now_secs)
+                .saturating_add(WINDOW_BURST_SECS);
+            return Err(reset_at);
+        }
+        queue.push_back(now_secs);
+        Ok(())
+    }
+}

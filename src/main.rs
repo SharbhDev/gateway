@@ -8,7 +8,9 @@ use gateway::config::{
     generate_signing_key_file, generate_tenant_token_file, load_gateway_config,
     load_gateway_runtime, verifying_key_hex,
 };
-use gateway::server::{run_canary_probe_once, serve_tcp_with_shutdown, spawn_canary_scheduler};
+use gateway::server::{
+    run_canary_probe_once, run_canary_probes_all, serve_tcp_with_shutdown, spawn_canary_scheduler,
+};
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::Arc;
@@ -177,18 +179,37 @@ async fn main() -> ExitCode {
                 eprintln!("error: config does not define a 'canary' block");
                 return ExitCode::FAILURE;
             };
-            let record = run_canary_probe_once(&cfg, &sched).await;
-            match serde_json::to_string_pretty(&record) {
-                Ok(s) => println!("{s}"),
-                Err(e) => {
-                    eprintln!("error: serialize canary record: {e}");
-                    return ExitCode::FAILURE;
+            if cfg.fallback_upstreams.is_empty() {
+                let record = run_canary_probe_once(&cfg, &sched).await;
+                match serde_json::to_string_pretty(&record) {
+                    Ok(s) => println!("{s}"),
+                    Err(e) => {
+                        eprintln!("error: serialize canary record: {e}");
+                        return ExitCode::FAILURE;
+                    }
                 }
-            }
-            if record.verdict == CanaryProbeVerdict::Healthy {
-                ExitCode::SUCCESS
+                if record.verdict == CanaryProbeVerdict::Healthy {
+                    ExitCode::SUCCESS
+                } else {
+                    ExitCode::FAILURE
+                }
             } else {
-                ExitCode::FAILURE
+                let records = run_canary_probes_all(&cfg, &sched).await;
+                match serde_json::to_string_pretty(&records) {
+                    Ok(s) => println!("{s}"),
+                    Err(e) => {
+                        eprintln!("error: serialize canary records: {e}");
+                        return ExitCode::FAILURE;
+                    }
+                }
+                if records
+                    .iter()
+                    .all(|r| r.verdict == CanaryProbeVerdict::Healthy)
+                {
+                    ExitCode::SUCCESS
+                } else {
+                    ExitCode::FAILURE
+                }
             }
         }
         "keygen" => {

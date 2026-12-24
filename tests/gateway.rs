@@ -215,6 +215,7 @@ async fn live_gateway_injects_sharded_key_cache_key_and_emits_signed_headers() {
         metrics: Arc::new(GatewayMetrics::default()),
         billing_state_path: None,
         tls_server_config: None,
+        rpm_limiter: gateway::billing::BurstRpmLimiter::new(),
         fallback_upstreams: Vec::new(),
         in_price_per_mtok_micros: 300_000,
         out_price_per_mtok_micros: 1_200_000,
@@ -350,6 +351,7 @@ async fn self_host_config_loader_enforces_secrets_permissions_and_serves_live() 
                 risk_tier: RiskTier::Vetted,
                 zdr_contract_id: "dpa-1".to_owned(),
                 initial_credit_micros: 500_000,
+                max_rpm: None,
             },
             TenantFileEntry {
                 tenant_id: "t-pack".to_owned(),
@@ -359,6 +361,7 @@ async fn self_host_config_loader_enforces_secrets_permissions_and_serves_live() 
                 risk_tier: RiskTier::Standard,
                 zdr_contract_id: "dpa-2".to_owned(),
                 initial_credit_micros: 0,
+                max_rpm: None,
             },
         ],
         upstream_shards,
@@ -559,6 +562,7 @@ fn cli_check_and_pubkey_subcommands_work_with_env() {
             risk_tier: RiskTier::Vetted,
             zdr_contract_id: "dpa-cli".to_owned(),
             initial_credit_micros: 0,
+            max_rpm: None,
         }],
         upstream_shards,
         billing_state_path: None,
@@ -670,6 +674,7 @@ async fn live_canary_probe_quarantines_and_recovers_gateway_route() {
         metrics: Arc::new(GatewayMetrics::default()),
         billing_state_path: None,
         tls_server_config: None,
+        rpm_limiter: gateway::billing::BurstRpmLimiter::new(),
         fallback_upstreams: Vec::new(),
         in_price_per_mtok_micros: 100_000,
         out_price_per_mtok_micros: 200_000,
@@ -834,6 +839,7 @@ fn cli_keygen_writes_0600_seed_refuses_overwrite_and_loads_in_check() {
             risk_tier: RiskTier::Vetted,
             zdr_contract_id: "dpa-kg".to_owned(),
             initial_credit_micros: 0,
+            max_rpm: None,
         }],
         upstream_shards,
         billing_state_path: None,
@@ -952,6 +958,7 @@ async fn server_readyz_models_methods_usage_cache_billing_and_graceful_shutdown(
         metrics: Arc::new(GatewayMetrics::default()),
         billing_state_path: None,
         tls_server_config: None,
+        rpm_limiter: gateway::billing::BurstRpmLimiter::new(),
         fallback_upstreams: Vec::new(),
         in_price_per_mtok_micros: 1_000_000,
         out_price_per_mtok_micros: 2_000_000,
@@ -1205,6 +1212,7 @@ async fn blind_sse_streams_incrementally_holds_pack_slot_and_bills_on_disconnect
         metrics: Arc::new(GatewayMetrics::default()),
         billing_state_path: None,
         tls_server_config: None,
+        rpm_limiter: gateway::billing::BurstRpmLimiter::new(),
         fallback_upstreams: Vec::new(),
         in_price_per_mtok_micros: 1_000_000,
         out_price_per_mtok_micros: 2_000_000,
@@ -1407,6 +1415,7 @@ async fn blind_sse_settles_exact_usage_and_cached_tokens_for_chat_and_responses(
         metrics: Arc::new(GatewayMetrics::default()),
         billing_state_path: None,
         tls_server_config: None,
+        rpm_limiter: gateway::billing::BurstRpmLimiter::new(),
         fallback_upstreams: Vec::new(),
         in_price_per_mtok_micros: 1_000_000,
         out_price_per_mtok_micros: 2_000_000,
@@ -1540,6 +1549,7 @@ async fn prometheus_metrics_endpoint_reports_counters_gauges_and_enforces_get() 
         metrics: Arc::new(GatewayMetrics::default()),
         billing_state_path: None,
         tls_server_config: None,
+        rpm_limiter: gateway::billing::BurstRpmLimiter::new(),
         fallback_upstreams: Vec::new(),
         in_price_per_mtok_micros: 1_000_000,
         out_price_per_mtok_micros: 2_000_000,
@@ -1689,6 +1699,7 @@ async fn billing_ledger_snapshot_persists_across_config_reload_without_double_cr
                 risk_tier: RiskTier::Vetted,
                 zdr_contract_id: "dpa-pm".to_owned(),
                 initial_credit_micros: 500_000,
+                max_rpm: None,
             },
             TenantFileEntry {
                 tenant_id: "p-pack".to_owned(),
@@ -1698,6 +1709,7 @@ async fn billing_ledger_snapshot_persists_across_config_reload_without_double_cr
                 risk_tier: RiskTier::Vetted,
                 zdr_contract_id: "dpa-pp".to_owned(),
                 initial_credit_micros: 0,
+                max_rpm: None,
             },
         ],
         upstream_shards,
@@ -1862,6 +1874,7 @@ async fn tls_termination_serves_https_endpoints_and_enforces_0600_key_guards() {
             risk_tier: RiskTier::Vetted,
             zdr_contract_id: "dpa-tls".to_owned(),
             initial_credit_micros: 0,
+            max_rpm: None,
         }],
         upstream_shards,
         billing_state_path: None,
@@ -2137,6 +2150,7 @@ async fn gateway_fails_over_to_healthy_secondary_when_primary_is_quarantined_and
         metrics: Arc::new(GatewayMetrics::default()),
         billing_state_path: None,
         tls_server_config: None,
+        rpm_limiter: gateway::billing::BurstRpmLimiter::new(),
         in_price_per_mtok_micros: 300_000,
         out_price_per_mtok_micros: 1_200_000,
     });
@@ -2261,4 +2275,251 @@ async fn gateway_fails_over_to_healthy_secondary_when_primary_is_quarantined_and
     let _ = gw_task.await;
     primary_task.abort();
     secondary_task.abort();
+}
+
+#[tokio::test]
+async fn multi_upstream_canary_probes_all_targets_and_recovers_primary() {
+    use gateway::billing::{BurstRpmLimiter, PackCaps};
+    use gateway::canary::{CanaryProbeVerdict, CanaryScheduleConfig};
+    use gateway::server::{UpstreamTarget, run_canary_probes_all};
+    use sha2::{Digest, Sha256};
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let canonical_json = r#"{"ok":true,"status":"pass"}"#;
+    let expected_sha: String = Sha256::digest(canonical_json.as_bytes())
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+
+    let primary_healthy = Arc::new(AtomicBool::new(false));
+    let p_flag = Arc::clone(&primary_healthy);
+
+    let primary_listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .unwrap_or_else(|e| panic!("bind primary: {e}"));
+    let primary_addr = primary_listener
+        .local_addr()
+        .unwrap_or_else(|e| panic!("primary addr: {e}"));
+    let primary_task = tokio::spawn(async move {
+        while let Ok((mut tcp, _)) = primary_listener.accept().await {
+            let mut buf = vec![0u8; 4096];
+            let _ = tcp.read(&mut buf).await;
+            let content = if p_flag.load(Ordering::SeqCst) {
+                canonical_json
+            } else {
+                r#"{"ok":false,"status":"degraded"}"#
+            };
+            let escaped = content.replace('"', "\\\"");
+            let body = format!(r#"{{"choices":[{{"message":{{"content":"{escaped}"}}}}]}}"#);
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = tcp.write_all(resp.as_bytes()).await;
+        }
+    });
+
+    let secondary_listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .unwrap_or_else(|e| panic!("bind secondary: {e}"));
+    let secondary_addr = secondary_listener
+        .local_addr()
+        .unwrap_or_else(|e| panic!("secondary addr: {e}"));
+    let secondary_task = tokio::spawn(async move {
+        while let Ok((mut tcp, _)) = secondary_listener.accept().await {
+            let mut buf = vec![0u8; 4096];
+            let _ = tcp.read(&mut buf).await;
+            let escaped = canonical_json.replace('"', "\\\"");
+            let body = format!(r#"{{"choices":[{{"message":{{"content":"{escaped}"}}}}]}}"#);
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = tcp.write_all(resp.as_bytes()).await;
+        }
+    });
+
+    let mut key_shards = UpstreamKeyShards::new();
+    key_shards.insert(RiskTier::Vetted, "canary-key".to_owned());
+    let cfg = GatewayConfig {
+        upstream_base_url: format!("http://{primary_addr}"),
+        upstream_provider: "primary".to_owned(),
+        fallback_upstreams: vec![UpstreamTarget {
+            provider: "secondary".to_owned(),
+            base_url: format!("http://{secondary_addr}"),
+        }],
+        signing_key_id: "gw-mc".to_owned(),
+        signing_key: SigningKey::from_bytes(&[0x51u8; 32]),
+        hmac_secret: Zeroizing::new(b"0123456789abcdef-canary".to_vec()),
+        tenants: TenantRegistry::new(),
+        key_shards,
+        metered: MeteredLedger::new(),
+        pack: PackLedger::new(PackCaps::default()),
+        health: HostHealthRegistry::new(),
+        metrics: Arc::new(GatewayMetrics::default()),
+        billing_state_path: None,
+        tls_server_config: None,
+        rpm_limiter: BurstRpmLimiter::new(),
+        in_price_per_mtok_micros: 300_000,
+        out_price_per_mtok_micros: 1_200_000,
+    };
+    let sched = CanaryScheduleConfig {
+        enabled: true,
+        interval_secs: 60,
+        risk_tier: RiskTier::Vetted,
+        probe_id: "mc-1".to_owned(),
+        model_id: "m".to_owned(),
+        prompt: "ping".to_owned(),
+        required_json_keys: vec!["ok".to_owned(), "status".to_owned()],
+        expected_canonical_sha256: expected_sha,
+    };
+
+    // 1. Primary degraded, secondary healthy -> selects secondary with sticky_hit=false.
+    let recs1 = run_canary_probes_all(&cfg, &sched).await;
+    assert_eq!(recs1.len(), 2);
+    assert_eq!(recs1[0].upstream_provider, "primary");
+    assert_eq!(recs1[0].verdict, CanaryProbeVerdict::QuantizationDegraded);
+    assert_eq!(recs1[1].upstream_provider, "secondary");
+    assert_eq!(recs1[1].verdict, CanaryProbeVerdict::Healthy);
+    assert_eq!(
+        cfg.select_healthy_upstream().map(|(p, _, s)| (p, s)),
+        Some(("secondary", false))
+    );
+
+    // 2. Primary recovers -> selects primary with sticky_hit=true.
+    primary_healthy.store(true, Ordering::SeqCst);
+    let recs2 = run_canary_probes_all(&cfg, &sched).await;
+    assert!(
+        recs2
+            .iter()
+            .all(|r| r.verdict == CanaryProbeVerdict::Healthy)
+    );
+    assert_eq!(
+        cfg.select_healthy_upstream().map(|(p, _, s)| (p, s)),
+        Some(("primary", true))
+    );
+
+    primary_task.abort();
+    secondary_task.abort();
+}
+
+#[tokio::test]
+async fn tenant_burst_rpm_limiter_enforces_429_with_retry_after_without_charging_balance() {
+    use gateway::billing::{BurstRpmLimiter, PackCaps};
+    use gateway::server::serve_on_listener_with_shutdown;
+
+    let up_listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .unwrap_or_else(|e| panic!("bind up: {e}"));
+    let up_addr = up_listener
+        .local_addr()
+        .unwrap_or_else(|e| panic!("up addr: {e}"));
+    let up_task = tokio::spawn(async move {
+        while let Ok((mut tcp, _)) = up_listener.accept().await {
+            let mut buf = vec![0u8; 4096];
+            let _ = tcp.read(&mut buf).await;
+            let body = r#"{"id":"rpm","choices":[{"message":{"content":"ok"}}],"usage":{"prompt_tokens":100,"completion_tokens":50}}"#;
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = tcp.write_all(resp.as_bytes()).await;
+        }
+    });
+
+    let mut tenants = TenantRegistry::new();
+    tenants.register_key(
+        "t-rpm",
+        "srx_gw_rpm_test_token",
+        GatewayMode::Metered,
+        RiskTier::Vetted,
+        "dpa-rpm",
+    );
+    tenants.set_tenant_max_rpm("t-rpm", Some(2));
+    let mut shards = UpstreamKeyShards::new();
+    shards.insert(RiskTier::Vetted, "upstream-rpm-key".to_owned());
+    let metered = MeteredLedger::new();
+    metered
+        .credit("t-rpm", 1_000_000)
+        .unwrap_or_else(|e| panic!("credit: {e}"));
+    let metered_check = metered.clone();
+
+    let cfg = Arc::new(GatewayConfig {
+        upstream_base_url: format!("http://{up_addr}"),
+        upstream_provider: "primary".to_owned(),
+        fallback_upstreams: Vec::new(),
+        signing_key_id: "gw-rpm".to_owned(),
+        signing_key: SigningKey::from_bytes(&[0x52u8; 32]),
+        hmac_secret: Zeroizing::new(b"0123456789abcdef-rpm".to_vec()),
+        tenants,
+        key_shards: shards,
+        metered,
+        pack: PackLedger::new(PackCaps::default()),
+        health: HostHealthRegistry::new(),
+        metrics: Arc::new(GatewayMetrics::default()),
+        billing_state_path: None,
+        tls_server_config: None,
+        rpm_limiter: BurstRpmLimiter::new(),
+        in_price_per_mtok_micros: 300_000,
+        out_price_per_mtok_micros: 1_200_000,
+    });
+
+    let gw_listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .unwrap_or_else(|e| panic!("bind gw: {e}"));
+    let gw_addr = gw_listener
+        .local_addr()
+        .unwrap_or_else(|e| panic!("gw addr: {e}"));
+    let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+    let gw_task = tokio::spawn(serve_on_listener_with_shutdown(gw_listener, cfg, async {
+        let _ = rx.await;
+    }));
+
+    let send_raw = |req: String| async move {
+        let mut s = tokio::net::TcpStream::connect(gw_addr)
+            .await
+            .unwrap_or_else(|e| panic!("connect gw: {e}"));
+        s.write_all(req.as_bytes())
+            .await
+            .unwrap_or_else(|e| panic!("write gw: {e}"));
+        let mut resp = String::new();
+        let _ = s.read_to_string(&mut resp).await;
+        resp
+    };
+    let post_chat = |req_id: &str| {
+        let body = r#"{"model":"m","messages":[{"role":"user","content":"hi"}]}"#;
+        format!(
+            "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer srx_gw_rpm_test_token\r\nContent-Type: application/json\r\nX-Request-Id: {req_id}\r\nIdempotency-Key: {req_id}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        )
+    };
+
+    let r1 = send_raw(post_chat("rpm-1")).await;
+    assert!(r1.starts_with("HTTP/1.1 200 "), "{r1}");
+    let r2 = send_raw(post_chat("rpm-2")).await;
+    assert!(r2.starts_with("HTTP/1.1 200 "), "{r2}");
+    let (_, bal_after_2, _) = metered_check.snapshot_stats();
+
+    let r3 = send_raw(post_chat("rpm-3")).await;
+    assert!(r3.starts_with("HTTP/1.1 429 "), "{r3}");
+    let lower = r3.to_ascii_lowercase();
+    assert!(lower.contains("\r\nretry-after: "), "{r3}");
+    assert!(lower.contains("x-srx-limit-kind: burst"), "{r3}");
+    assert!(lower.contains("x-srx-quota-state: red"), "{r3}");
+    assert!(lower.contains("x-srx-quota-reset-at: "), "{r3}");
+    let (_, bal_after_3, _) = metered_check.snapshot_stats();
+    assert_eq!(bal_after_3, bal_after_2);
+
+    let metrics = send_raw(
+        "GET /metrics HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n".to_owned(),
+    )
+    .await;
+    assert!(
+        metrics.contains("srx_gateway_requests_rate_limited_total 1"),
+        "{metrics}"
+    );
+
+    let _ = tx.send(());
+    let _ = gw_task.await;
+    up_task.abort();
 }
