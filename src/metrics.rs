@@ -36,6 +36,13 @@ pub struct GatewayMetrics {
     pub billing_snapshots_failed_total: AtomicU64,
 }
 
+fn is_bidi_override(c: char) -> bool {
+    matches!(
+        c,
+        '\u{061C}' | '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}'
+    )
+}
+
 fn escape_label_value(raw: &str) -> String {
     let mut out = String::with_capacity(raw.len());
     for ch in raw.chars() {
@@ -43,6 +50,7 @@ fn escape_label_value(raw: &str) -> String {
             '\\' => out.push_str("\\\\"),
             '"' => out.push_str("\\\""),
             '\n' => out.push_str("\\n"),
+            c if c.is_control() || is_bidi_override(c) => {}
             c => out.push(c),
         }
     }
@@ -296,5 +304,17 @@ impl GatewayMetrics {
         );
 
         out
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn escape_label_value_strips_cr_controls_and_bidi_while_preserving_prometheus_escapes() {
+        assert_eq!(escape_label_value("a\\b\"c\nd"), "a\\\\b\\\"c\\nd");
+        assert_eq!(escape_label_value("prov\r\nfake 1"), "prov\\nfake 1");
+        assert_eq!(escape_label_value("prov\x00\x7f\u{202E}evil"), "provevil");
     }
 }
