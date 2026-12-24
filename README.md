@@ -140,7 +140,8 @@ Existing metered balances stay intact on reload; new metered tenants receive `in
 * `POST /v1/embeddings`: Authenticated OpenAI-compatible embeddings proxy without `prompt_cache_key` mutation, with prompt-token billing, active failover, and signed `x-srx-route-attestation`.
 * Wrong HTTP methods return `405 Method Not Allowed` with an `Allow` header.
 * `srx-gateway serve` stops cleanly on `SIGINT` and `SIGTERM`, drains in-flight connections for up to 5 seconds, flushes the billing snapshot off the Tokio workers, and aborts background tasks.
-* `srx-gateway serve` caps concurrent client connections at `1024`, runs `SIGHUP` reloads off the Tokio workers, and exposes `srx_gateway_active_connections` and `srx_gateway_upstream_latency_ms_{sum,count}` on `GET /metrics`.
+* `srx-gateway serve` caps concurrent client connections at `1024`, caches a shared `rustls` root store, pools HTTP/1.1 keep-alive upstream sockets (`<= 16` per origin, 45-second TTL, auto-redial on stale EOF, SSE reuse only after clean EOF), and runs `SIGHUP` reloads off the Tokio workers.
+* `GET /metrics` exposes `srx_gateway_active_connections`, `srx_gateway_upstream_latency_ms_{sum,count}`, and `srx_gateway_upstream_pool_{hits,misses}_total`.
 
 Run the verification suite:
 

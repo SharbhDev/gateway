@@ -22,6 +22,8 @@ pub struct GatewayMetrics {
     pub active_connections: AtomicU64,
     pub upstream_latency_ms_sum: AtomicU64,
     pub upstream_latency_ms_count: AtomicU64,
+    pub upstream_pool_hits_total: AtomicU64,
+    pub upstream_pool_misses_total: AtomicU64,
     pub metered_billed_micros_total: AtomicU64,
     pub pack_weighted_micros_total: AtomicU64,
     pub sse_disconnect_settlements_total: AtomicU64,
@@ -164,6 +166,18 @@ impl GatewayMetrics {
             "srx_gateway_upstream_latency_ms_count",
             "Total upstream response-head attempts timed.",
             self.upstream_latency_ms_count.load(Ordering::Relaxed),
+        );
+        write_counter(
+            &mut out,
+            "srx_gateway_upstream_pool_hits_total",
+            "Total upstream requests served over a reused keep-alive connection.",
+            self.upstream_pool_hits_total.load(Ordering::Relaxed),
+        );
+        write_counter(
+            &mut out,
+            "srx_gateway_upstream_pool_misses_total",
+            "Total upstream requests that dialed a fresh TCP/TLS connection.",
+            self.upstream_pool_misses_total.load(Ordering::Relaxed),
         );
         write_counter(
             &mut out,

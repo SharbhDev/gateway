@@ -21,16 +21,18 @@ use http_body_util::combinators::BoxBody;
 use http_body_util::{BodyExt, Full, Limited};
 use hyper::body::{Body, Frame, Incoming, SizeHint};
 use hyper::header::{
-    ALLOW, AUTHORIZATION, CACHE_CONTROL, CONTENT_LENGTH, CONTENT_TYPE, COOKIE, HOST, RETRY_AFTER,
+    ALLOW, AUTHORIZATION, CACHE_CONTROL, CONNECTION, CONTENT_LENGTH, CONTENT_TYPE, COOKIE, HOST,
+    RETRY_AFTER,
 };
 use hyper::service::service_fn;
 use hyper::{Method, Request, Response, StatusCode};
 use hyper_util::rt::TokioIo;
 use rustls::pki_types::ServerName;
+use std::collections::{BTreeMap, VecDeque};
 use std::net::SocketAddr;
 use std::pin::Pin;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use zeroize::Zeroizing;
@@ -42,7 +44,75 @@ const UPSTREAM_TIMEOUT: Duration = Duration::from_secs(30);
 /// Maximum concurrent client TCP connections accepted simultaneously.
 pub const MAX_CONCURRENT_CONNECTIONS: usize = 1024;
 const DEFAULT_SHUTDOWN_DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
+const MAX_IDLE_CONNS_PER_ORIGIN: usize = 16;
+const MAX_POOLED_ORIGINS: usize = 64;
+const IDLE_CONN_TTL: Duration = Duration::from_secs(45);
 static REQ_SEQ: AtomicU64 = AtomicU64::new(1);
+
+type UpstreamOriginKey = (bool, String, u16);
+type UpstreamSender = hyper::client::conn::http1::SendRequest<Full<Bytes>>;
+
+struct PooledUpstreamConn {
+    sender: UpstreamSender,
+    last_used: Instant,
+}
+
+#[derive(Default)]
+struct UpstreamConnPool {
+    idle: Mutex<BTreeMap<UpstreamOriginKey, VecDeque<PooledUpstreamConn>>>,
+}
+
+impl UpstreamConnPool {
+    fn new() -> Self {
+        Self::default()
+    }
+
+    fn take(&self, key: &UpstreamOriginKey) -> Option<UpstreamSender> {
+        let mut map = self.idle.lock().ok()?;
+        let queue = map.get_mut(key)?;
+        while let Some(entry) = queue.pop_back() {
+            if entry.last_used.elapsed() < IDLE_CONN_TTL && !entry.sender.is_closed() {
+                return Some(entry.sender);
+            }
+        }
+        None
+    }
+
+    fn put(&self, key: UpstreamOriginKey, sender: UpstreamSender) {
+        if sender.is_closed() {
+            return;
+        }
+        let Ok(mut map) = self.idle.lock() else {
+            return;
+        };
+        if !map.contains_key(&key) && map.len() >= MAX_POOLED_ORIGINS {
+            return;
+        }
+        let queue = map.entry(key).or_default();
+        queue.retain(|e| e.last_used.elapsed() < IDLE_CONN_TTL && !e.sender.is_closed());
+        while queue.len() >= MAX_IDLE_CONNS_PER_ORIGIN {
+            queue.pop_front();
+        }
+        queue.push_back(PooledUpstreamConn {
+            sender,
+            last_used: Instant::now(),
+        });
+    }
+}
+
+fn response_requests_close(resp: &Response<Incoming>) -> bool {
+    resp.headers().get_all(CONNECTION).iter().any(|val| {
+        val.to_str().is_ok_and(|s| {
+            s.split(',')
+                .any(|tok| tok.trim().eq_ignore_ascii_case("close"))
+        })
+    })
+}
+
+fn shared_rustls_client_config() -> Result<Arc<rustls::ClientConfig>, String> {
+    static CLIENT_CFG: OnceLock<Result<Arc<rustls::ClientConfig>, String>> = OnceLock::new();
+    CLIENT_CFG.get_or_init(build_rustls_config).clone()
+}
 
 fn record_upstream_latency(metrics: &GatewayMetrics, started: Instant) {
     let elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
@@ -208,6 +278,9 @@ struct BlindSseStreamBody {
     out_price_per_mtok_micros: u64,
     work_class: PackWorkClass,
     _pack_guard: Option<StreamSlotGuard>,
+    pool: Option<Arc<UpstreamConnPool>>,
+    origin_key: Option<UpstreamOriginKey>,
+    sender: Option<UpstreamSender>,
 }
 
 impl BlindSseStreamBody {
@@ -329,10 +402,18 @@ impl Body for BlindSseStreamBody {
                 Poll::Ready(Some(Ok(frame)))
             }
             Poll::Ready(None) => {
+                if let (Some(pool), Some(key), Some(sender)) =
+                    (this.pool.take(), this.origin_key.take(), this.sender.take())
+                {
+                    pool.put(key, sender);
+                }
                 this.settle_once(false);
                 Poll::Ready(None)
             }
             Poll::Ready(Some(Err(err))) => {
+                this.pool = None;
+                this.origin_key = None;
+                this.sender = None;
                 this.settle_once(true);
                 Poll::Ready(Some(Err(err)))
             }
@@ -529,6 +610,7 @@ fn prepare_embeddings_body(body: Bytes) -> (Bytes, String, u64, u64) {
 async fn handle_request(
     req: Request<Incoming>,
     cfg: Arc<GatewayConfig>,
+    pool: Arc<UpstreamConnPool>,
 ) -> Result<Response<RespBody>, hyper::Error> {
     let method = req.method().clone();
     let path = req.uri().path().to_owned();
@@ -696,6 +778,8 @@ async fn handle_request(
                 &upstream_key,
                 None,
                 &request_id,
+                Some(pool.as_ref()),
+                Some(cfg.metrics.as_ref()),
             )
             .await
             {
@@ -968,7 +1052,7 @@ async fn handle_request(
     };
 
     let total_candidates = candidates.len();
-    let mut chosen: Option<(String, bool, Response<Incoming>)> = None;
+    let mut chosen: Option<(String, bool, UpstreamHead)> = None;
     let mut last_before_err: Option<String> = None;
     for (idx, (cand_provider, cand_base_url, cand_sticky)) in candidates.into_iter().enumerate() {
         let Some(upstream_key) = cfg
@@ -986,19 +1070,21 @@ async fn handle_request(
             &upstream_key,
             Some(fwd_body.clone()),
             &request_id,
+            Some(pool.as_ref()),
+            Some(cfg.metrics.as_ref()),
         )
         .await
         {
-            Ok(resp) => {
+            Ok(head) => {
                 record_upstream_latency(&cfg.metrics, t0);
-                if is_retryable_upstream_status(resp.status()) {
+                if is_retryable_upstream_status(head.resp.status()) {
                     if cfg.health.record_connect_failure(&cand_provider) {
                         cfg.metrics.inc(&cfg.metrics.passive_quarantines_total);
                     }
                     if idx + 1 < total_candidates {
                         last_before_err = Some(format!(
                             "upstream returned status {}",
-                            resp.status().as_u16()
+                            head.resp.status().as_u16()
                         ));
                         continue;
                     }
@@ -1008,7 +1094,7 @@ async fn handle_request(
                 if !cand_sticky {
                     cfg.metrics.inc(&cfg.metrics.upstream_failovers_total);
                 }
-                chosen = Some((cand_provider, cand_sticky, resp));
+                chosen = Some((cand_provider, cand_sticky, head));
                 break;
             }
             Err(UpstreamPostError::BeforeResponse(msg)) => {
@@ -1035,7 +1121,7 @@ async fn handle_request(
             }
         }
     }
-    let Some((sel_provider, sticky_hit, up_resp)) = chosen else {
+    let Some((sel_provider, sticky_hit, up_head)) = chosen else {
         cfg.metrics.inc(&cfg.metrics.requests_upstream_errors_total);
         if tenant.mode == GatewayMode::Metered {
             let _ = cfg.metered.settle(&idem_key, 0);
@@ -1045,6 +1131,12 @@ async fn handle_request(
             &last_before_err.unwrap_or_else(|| "upstream connect failed".to_owned()),
         ));
     };
+    let UpstreamHead {
+        resp: up_resp,
+        sender: up_sender,
+        origin_key: up_origin_key,
+        keep_alive: up_keep_alive,
+    } = up_head;
     let status = up_resp.status();
     let content_type = up_resp
         .headers()
@@ -1069,6 +1161,15 @@ async fn handle_request(
         let att_hdr = sign_route_attestation(&att_payload, &cfg.signing_key_id, &cfg.signing_key)
             .and_then(|att| encode_route_attestation_header(&att))
             .unwrap_or_default();
+        let (sse_pool, sse_key, sse_sender) = if up_keep_alive {
+            (
+                Some(Arc::clone(&pool)),
+                Some(up_origin_key),
+                Some(up_sender),
+            )
+        } else {
+            (None, None, None)
+        };
         let stream_body = BlindSseStreamBody {
             inner: Box::pin(up_resp.into_body()),
             bytes_forwarded: 0,
@@ -1085,6 +1186,9 @@ async fn handle_request(
             out_price_per_mtok_micros,
             work_class,
             _pack_guard: _pack_guard.take(),
+            pool: sse_pool,
+            origin_key: sse_key,
+            sender: sse_sender,
         }
         .boxed();
         let resp = Response::builder()
@@ -1111,7 +1215,12 @@ async fn handle_request(
     }
 
     let resp_bytes = match up_resp.into_body().collect().await {
-        Ok(collected) => collected.to_bytes(),
+        Ok(collected) => {
+            if up_keep_alive {
+                pool.put(up_origin_key, up_sender);
+            }
+            collected.to_bytes()
+        }
         Err(_) => {
             // Bill-on-disconnect: settle consumed prefill estimate even on interrupted body.
             cfg.metrics.inc(&cfg.metrics.requests_upstream_errors_total);
@@ -1221,6 +1330,13 @@ enum UpstreamPostError {
     BodyInterrupted,
 }
 
+struct UpstreamHead {
+    resp: Response<Incoming>,
+    sender: UpstreamSender,
+    origin_key: UpstreamOriginKey,
+    keep_alive: bool,
+}
+
 async fn post_upstream_json(
     upstream_base_url: &str,
     path: &str,
@@ -1235,10 +1351,13 @@ async fn post_upstream_json(
         api_key,
         Some(Bytes::from(body)),
         request_id,
+        None,
+        None,
     )
     .await
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn send_upstream_request(
     upstream_base_url: &str,
     method: &str,
@@ -1246,52 +1365,58 @@ async fn send_upstream_request(
     api_key: &str,
     body: Option<Bytes>,
     request_id: &str,
+    pool: Option<&UpstreamConnPool>,
+    metrics: Option<&GatewayMetrics>,
 ) -> Result<(StatusCode, String, Bytes), UpstreamPostError> {
-    let up_resp =
-        send_upstream_head(upstream_base_url, method, path, api_key, body, request_id).await?;
-    let status = up_resp.status();
-    let content_type = up_resp
+    let head = send_upstream_head(
+        upstream_base_url,
+        method,
+        path,
+        api_key,
+        body,
+        request_id,
+        pool,
+        metrics,
+    )
+    .await?;
+    let status = head.resp.status();
+    let content_type = head
+        .resp
         .headers()
         .get(CONTENT_TYPE)
         .and_then(|v| v.to_str().ok())
         .unwrap_or("application/json")
         .to_owned();
-    let resp_bytes = up_resp
+    let resp_bytes = head
+        .resp
         .into_body()
         .collect()
         .await
         .map_err(|_| UpstreamPostError::BodyInterrupted)?
         .to_bytes();
+    if head.keep_alive
+        && let Some(p) = pool
+    {
+        p.put(head.origin_key, head.sender);
+    }
     Ok((status, content_type, resp_bytes))
 }
 
-async fn send_upstream_head(
-    upstream_base_url: &str,
-    method: &str,
-    path: &str,
-    api_key: &str,
-    body: Option<Bytes>,
-    request_id: &str,
-) -> Result<Response<Incoming>, UpstreamPostError> {
-    let (is_tls, up_host, up_port, up_prefix) =
-        parse_upstream_url(upstream_base_url).map_err(UpstreamPostError::BeforeResponse)?;
-    let up_path = format!("{up_prefix}{path}");
-    let authority = if (is_tls && up_port == 443) || (!is_tls && up_port == 80) {
-        up_host.clone()
-    } else {
-        format!("{up_host}:{up_port}")
-    };
-
-    let mut sender = if is_tls {
-        let tls_cfg = build_rustls_config().map_err(UpstreamPostError::BeforeResponse)?;
+async fn dial_upstream(
+    is_tls: bool,
+    up_host: &str,
+    up_port: u16,
+) -> Result<UpstreamSender, UpstreamPostError> {
+    if is_tls {
+        let tls_cfg = shared_rustls_client_config().map_err(UpstreamPostError::BeforeResponse)?;
         let tcp = tokio::time::timeout(
             UPSTREAM_TIMEOUT,
-            tokio::net::TcpStream::connect((up_host.as_str(), up_port)),
+            tokio::net::TcpStream::connect((up_host, up_port)),
         )
         .await
         .map_err(|_| UpstreamPostError::BeforeResponse("upstream connect timed out".to_owned()))?
         .map_err(|_| UpstreamPostError::BeforeResponse("upstream connect failed".to_owned()))?;
-        let sni = ServerName::try_from(up_host.clone())
+        let sni = ServerName::try_from(up_host.to_owned())
             .map_err(|_| UpstreamPostError::BeforeResponse("invalid upstream SNI".to_owned()))?;
         let connector = tokio_rustls::TlsConnector::from(tls_cfg);
         let tls = tokio::time::timeout(UPSTREAM_TIMEOUT, connector.connect(sni, tcp))
@@ -1312,11 +1437,11 @@ async fn send_upstream_head(
         tokio::spawn(async move {
             let _ = conn.await;
         });
-        snd
+        Ok(snd)
     } else {
         let tcp = tokio::time::timeout(
             UPSTREAM_TIMEOUT,
-            tokio::net::TcpStream::connect((up_host.as_str(), up_port)),
+            tokio::net::TcpStream::connect((up_host, up_port)),
         )
         .await
         .map_err(|_| UpstreamPostError::BeforeResponse("upstream connect timed out".to_owned()))?
@@ -1333,14 +1458,23 @@ async fn send_upstream_head(
         tokio::spawn(async move {
             let _ = conn.await;
         });
-        snd
-    };
+        Ok(snd)
+    }
+}
 
+fn build_upstream_request(
+    method: &str,
+    up_path: &str,
+    authority: &str,
+    api_key: &str,
+    body: Option<Bytes>,
+    request_id: &str,
+) -> Result<Request<Full<Bytes>>, UpstreamPostError> {
     let payload_bytes = body.unwrap_or_default();
     let mut builder = Request::builder()
         .method(method)
-        .uri(&up_path)
-        .header(HOST, &authority)
+        .uri(up_path)
+        .header(HOST, authority)
         .header(AUTHORIZATION, format!("Bearer {api_key}"))
         .header("x-request-id", request_id)
         .header(
@@ -1352,15 +1486,79 @@ async fn send_upstream_head(
             .header(CONTENT_TYPE, "application/json")
             .header(CONTENT_LENGTH, payload_bytes.len());
     }
-    let req = builder.body(Full::new(payload_bytes)).map_err(|_| {
-        UpstreamPostError::BeforeResponse("build upstream request failed".to_owned())
-    })?;
+    builder
+        .body(Full::new(payload_bytes))
+        .map_err(|_| UpstreamPostError::BeforeResponse("build upstream request failed".to_owned()))
+}
 
+#[allow(clippy::too_many_arguments)]
+async fn send_upstream_head(
+    upstream_base_url: &str,
+    method: &str,
+    path: &str,
+    api_key: &str,
+    body: Option<Bytes>,
+    request_id: &str,
+    pool: Option<&UpstreamConnPool>,
+    metrics: Option<&GatewayMetrics>,
+) -> Result<UpstreamHead, UpstreamPostError> {
+    let (is_tls, up_host, up_port, up_prefix) =
+        parse_upstream_url(upstream_base_url).map_err(UpstreamPostError::BeforeResponse)?;
+    let up_path = format!("{up_prefix}{path}");
+    let authority = if (is_tls && up_port == 443) || (!is_tls && up_port == 80) {
+        up_host.clone()
+    } else {
+        format!("{up_host}:{up_port}")
+    };
+    let origin_key: UpstreamOriginKey = (is_tls, up_host.clone(), up_port);
+
+    if let Some(p) = pool
+        && let Some(mut sender) = p.take(&origin_key)
+    {
+        let req = build_upstream_request(
+            method,
+            &up_path,
+            &authority,
+            api_key,
+            body.clone(),
+            request_id,
+        )?;
+        let ready_ok = tokio::time::timeout(UPSTREAM_TIMEOUT, sender.ready())
+            .await
+            .is_ok_and(|r| r.is_ok());
+        if ready_ok
+            && let Ok(Ok(up_resp)) =
+                tokio::time::timeout(UPSTREAM_TIMEOUT, sender.send_request(req)).await
+        {
+            if let Some(m) = metrics {
+                m.inc(&m.upstream_pool_hits_total);
+            }
+            let keep_alive = !response_requests_close(&up_resp);
+            return Ok(UpstreamHead {
+                resp: up_resp,
+                sender,
+                origin_key,
+                keep_alive,
+            });
+        }
+    }
+
+    let mut sender = dial_upstream(is_tls, &up_host, up_port).await?;
+    let req = build_upstream_request(method, &up_path, &authority, api_key, body, request_id)?;
     let up_resp = tokio::time::timeout(UPSTREAM_TIMEOUT, sender.send_request(req))
         .await
         .map_err(|_| UpstreamPostError::BeforeResponse("upstream send timed out".to_owned()))?
         .map_err(|_| UpstreamPostError::BeforeResponse("upstream send failed".to_owned()))?;
-    Ok(up_resp)
+    if let Some(m) = metrics {
+        m.inc(&m.upstream_pool_misses_total);
+    }
+    let keep_alive = !response_requests_close(&up_resp);
+    Ok(UpstreamHead {
+        resp: up_resp,
+        sender,
+        origin_key,
+        keep_alive,
+    })
 }
 
 async fn run_canary_probe_for_target(
@@ -1519,6 +1717,7 @@ where
         .map(|s| tokio_rustls::TlsAcceptor::from(Arc::clone(s)));
     let conn_sem = Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_CONNECTIONS));
     let drain_notify = Arc::new(tokio::sync::Notify::new());
+    let pool = Arc::new(UpstreamConnPool::new());
     loop {
         let permit = tokio::select! {
             _ = &mut shutdown => break,
@@ -1548,10 +1747,13 @@ where
             _permit: permit,
         };
         let cfg_clone = Arc::clone(&cfg);
+        let pool_clone = Arc::clone(&pool);
         let acceptor = tls_acceptor.clone();
         tokio::spawn(async move {
             let _conn_guard = guard;
-            let svc = service_fn(move |req| handle_request(req, Arc::clone(&cfg_clone)));
+            let svc = service_fn(move |req| {
+                handle_request(req, Arc::clone(&cfg_clone), Arc::clone(&pool_clone))
+            });
             if let Some(acc) = acceptor {
                 let Ok(Ok(tls_stream)) =
                     tokio::time::timeout(TLS_HANDSHAKE_TIMEOUT, acc.accept(stream)).await

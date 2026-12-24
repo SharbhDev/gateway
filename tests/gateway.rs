@@ -3886,3 +3886,305 @@ async fn graceful_shutdown_drains_inflight_request_and_records_upstream_latency_
 
     let _ = up_task.await;
 }
+
+#[tokio::test]
+async fn upstream_keepalive_pool_reuses_connection_and_recovers_from_stale_eof() {
+    use gateway::billing::{BurstRpmLimiter, ModelPriceTable, PackCaps};
+    use gateway::server::serve_on_listener_with_shutdown;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let accepts = Arc::new(AtomicUsize::new(0));
+    let accepts_srv = Arc::clone(&accepts);
+    let up_listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .unwrap_or_else(|e| panic!("bind ka up: {e}"));
+    let up_addr = up_listener
+        .local_addr()
+        .unwrap_or_else(|e| panic!("ka up addr: {e}"));
+    let up_task = tokio::spawn(async move {
+        while let Ok((mut tcp, _)) = up_listener.accept().await {
+            let conn_id = accepts_srv.fetch_add(1, Ordering::SeqCst) + 1;
+            let mut served = 0usize;
+            loop {
+                let mut buf = vec![0u8; 8192];
+                let n = tcp.read(&mut buf).await.unwrap_or(0);
+                if n == 0 {
+                    break;
+                }
+                served += 1;
+                let body = format!(
+                    r#"{{"id":"ka-{conn_id}-{served}","choices":[{{"message":{{"content":"ka-ok"}}}}],"usage":{{"prompt_tokens":10,"completion_tokens":5}}}}"#
+                );
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: keep-alive\r\n\r\n{body}",
+                    body.len()
+                );
+                if tcp.write_all(resp.as_bytes()).await.is_err() {
+                    break;
+                }
+                if conn_id == 1 && served == 2 {
+                    // Force stale socket EOF after 2nd response on first TCP connection.
+                    break;
+                }
+            }
+        }
+    });
+
+    let mut tenants = TenantRegistry::new();
+    tenants.register_key(
+        "t-ka",
+        "srx_gw_ka_tok",
+        GatewayMode::Metered,
+        RiskTier::Vetted,
+        "dpa-ka",
+    );
+    let mut shards = UpstreamKeyShards::new();
+    shards.insert(RiskTier::Vetted, "upstream-ka-key".to_owned());
+    let metered = MeteredLedger::new();
+    metered
+        .credit("t-ka", 100_000)
+        .unwrap_or_else(|e| panic!("credit: {e}"));
+
+    let cfg = Arc::new(GatewayConfig {
+        upstream_base_url: format!("http://{up_addr}"),
+        upstream_provider: "primary".to_owned(),
+        fallback_upstreams: Vec::new(),
+        signing_key_id: "gw-ka".to_owned(),
+        signing_key: SigningKey::from_bytes(&[0x66u8; 32]),
+        hmac_secret: Zeroizing::new(b"0123456789abcdef-ka".to_vec()),
+        tenants,
+        key_shards: shards,
+        metered,
+        pack: PackLedger::new(PackCaps::default()),
+        health: HostHealthRegistry::new(),
+        metrics: Arc::new(GatewayMetrics::default()),
+        billing_state_path: None,
+        tls_server_config: None,
+        rpm_limiter: BurstRpmLimiter::new(),
+        model_prices: ModelPriceTable::new(),
+        in_price_per_mtok_micros: 300_000,
+        out_price_per_mtok_micros: 1_200_000,
+    });
+    let health = cfg.health.clone();
+    let metrics_ref = Arc::clone(&cfg.metrics);
+
+    let gw_listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .unwrap_or_else(|e| panic!("bind gw: {e}"));
+    let gw_addr = gw_listener
+        .local_addr()
+        .unwrap_or_else(|e| panic!("gw addr: {e}"));
+    let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+    let gw_task = tokio::spawn(serve_on_listener_with_shutdown(gw_listener, cfg, async {
+        let _ = rx.await;
+    }));
+
+    let post_chat = |req_id: &str| {
+        let body = r#"{"model":"m","messages":[{"role":"user","content":"hi"}]}"#;
+        format!(
+            "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer srx_gw_ka_tok\r\nContent-Type: application/json\r\nX-Request-Id: {req_id}\r\nIdempotency-Key: {req_id}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        )
+    };
+
+    let r1 = raw_http_request(gw_addr, &post_chat("ka-1")).await;
+    assert!(r1.starts_with("HTTP/1.1 200 "), "{r1}");
+    assert_eq!(accepts.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        metrics_ref
+            .upstream_pool_misses_total
+            .load(Ordering::Relaxed),
+        1
+    );
+    assert_eq!(
+        metrics_ref.upstream_pool_hits_total.load(Ordering::Relaxed),
+        0
+    );
+
+    let r2 = raw_http_request(gw_addr, &post_chat("ka-2")).await;
+    assert!(r2.starts_with("HTTP/1.1 200 "), "{r2}");
+    assert_eq!(accepts.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        metrics_ref
+            .upstream_pool_misses_total
+            .load(Ordering::Relaxed),
+        1
+    );
+    assert_eq!(
+        metrics_ref.upstream_pool_hits_total.load(Ordering::Relaxed),
+        1
+    );
+
+    // Give mock server a moment to drop TCP socket after 2nd response so pool entry is stale.
+    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    let r3 = raw_http_request(gw_addr, &post_chat("ka-3")).await;
+    assert!(r3.starts_with("HTTP/1.1 200 "), "{r3}");
+    assert_eq!(accepts.load(Ordering::SeqCst), 2);
+    assert_eq!(
+        metrics_ref
+            .upstream_pool_misses_total
+            .load(Ordering::Relaxed),
+        2
+    );
+    assert_eq!(
+        metrics_ref.upstream_pool_hits_total.load(Ordering::Relaxed),
+        1
+    );
+    assert_eq!(health.consecutive_failures("primary"), 0);
+
+    let metrics = raw_http_request(
+        gw_addr,
+        "GET /metrics HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+    )
+    .await;
+    assert!(
+        metrics.contains("srx_gateway_upstream_pool_hits_total 1"),
+        "{metrics}"
+    );
+    assert!(
+        metrics.contains("srx_gateway_upstream_pool_misses_total 2"),
+        "{metrics}"
+    );
+
+    let _ = tx.send(());
+    let _ = gw_task.await;
+    up_task.abort();
+}
+
+#[tokio::test]
+async fn sse_keepalive_stream_returns_connection_on_eof_and_discards_on_early_disconnect() {
+    use gateway::billing::{BurstRpmLimiter, ModelPriceTable, PackCaps};
+    use gateway::server::serve_on_listener_with_shutdown;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let accepts = Arc::new(AtomicUsize::new(0));
+    let req_seq = Arc::new(AtomicUsize::new(0));
+    let accepts_srv = Arc::clone(&accepts);
+    let seq_srv = Arc::clone(&req_seq);
+    let up_listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .unwrap_or_else(|e| panic!("bind sse ka up: {e}"));
+    let up_addr = up_listener
+        .local_addr()
+        .unwrap_or_else(|e| panic!("sse ka up addr: {e}"));
+    let up_task = tokio::spawn(async move {
+        while let Ok((mut tcp, _)) = up_listener.accept().await {
+            accepts_srv.fetch_add(1, Ordering::SeqCst);
+            let seq_conn = Arc::clone(&seq_srv);
+            tokio::spawn(async move {
+                loop {
+                    let mut buf = vec![0u8; 8192];
+                    let n = tcp.read(&mut buf).await.unwrap_or(0);
+                    if n == 0 {
+                        break;
+                    }
+                    let id = seq_conn.fetch_add(1, Ordering::SeqCst) + 1;
+                    let head = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n";
+                    let payload =
+                        "data: {\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":5}}\n\n";
+                    let chunk = format!("{:x}\r\n{payload}\r\n", payload.len());
+                    if tcp.write_all(head.as_bytes()).await.is_err()
+                        || tcp.write_all(chunk.as_bytes()).await.is_err()
+                        || tcp.flush().await.is_err()
+                    {
+                        break;
+                    }
+                    if id == 3 {
+                        // Hold 3rd stream open so client disconnects mid-stream.
+                        tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+                        break;
+                    }
+                    if tcp.write_all(b"0\r\n\r\n").await.is_err() || tcp.flush().await.is_err() {
+                        break;
+                    }
+                }
+            });
+        }
+    });
+
+    let mut tenants = TenantRegistry::new();
+    tenants.register_key(
+        "t-ska",
+        "srx_gw_sse_ka_tok",
+        GatewayMode::Metered,
+        RiskTier::Vetted,
+        "dpa-ska",
+    );
+    let mut shards = UpstreamKeyShards::new();
+    shards.insert(RiskTier::Vetted, "upstream-ska-key".to_owned());
+    let metered = MeteredLedger::new();
+    metered
+        .credit("t-ska", 100_000)
+        .unwrap_or_else(|e| panic!("credit: {e}"));
+
+    let cfg = Arc::new(GatewayConfig {
+        upstream_base_url: format!("http://{up_addr}"),
+        upstream_provider: "primary".to_owned(),
+        fallback_upstreams: Vec::new(),
+        signing_key_id: "gw-ska".to_owned(),
+        signing_key: SigningKey::from_bytes(&[0x67u8; 32]),
+        hmac_secret: Zeroizing::new(b"0123456789abcdef-ska".to_vec()),
+        tenants,
+        key_shards: shards,
+        metered,
+        pack: PackLedger::new(PackCaps::default()),
+        health: HostHealthRegistry::new(),
+        metrics: Arc::new(GatewayMetrics::default()),
+        billing_state_path: None,
+        tls_server_config: None,
+        rpm_limiter: BurstRpmLimiter::new(),
+        model_prices: ModelPriceTable::new(),
+        in_price_per_mtok_micros: 300_000,
+        out_price_per_mtok_micros: 1_200_000,
+    });
+    let metrics_ref = Arc::clone(&cfg.metrics);
+
+    let gw_listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .unwrap_or_else(|e| panic!("bind gw: {e}"));
+    let gw_addr = gw_listener
+        .local_addr()
+        .unwrap_or_else(|e| panic!("gw addr: {e}"));
+    let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+    let gw_task = tokio::spawn(serve_on_listener_with_shutdown(gw_listener, cfg, async {
+        let _ = rx.await;
+    }));
+
+    let post_sse = |req_id: &str| {
+        let body = r#"{"model":"m","stream":true,"messages":[{"role":"user","content":"hi"}]}"#;
+        format!(
+            "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer srx_gw_sse_ka_tok\r\nContent-Type: application/json\r\nX-Request-Id: {req_id}\r\nIdempotency-Key: {req_id}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        )
+    };
+
+    // Streams 1 and 2 finish cleanly and reuse the same upstream TCP socket.
+    let s1 = raw_http_request(gw_addr, &post_sse("ska-1")).await;
+    assert!(s1.starts_with("HTTP/1.1 200 "), "{s1}");
+    let s2 = raw_http_request(gw_addr, &post_sse("ska-2")).await;
+    assert!(s2.starts_with("HTTP/1.1 200 "), "{s2}");
+    assert_eq!(accepts.load(Ordering::SeqCst), 1);
+    assert!(metrics_ref.upstream_pool_hits_total.load(Ordering::Relaxed) >= 1);
+
+    // Stream 3 disconnects early -> must discard socket rather than pooling it.
+    {
+        let mut client = tokio::net::TcpStream::connect(gw_addr)
+            .await
+            .unwrap_or_else(|e| panic!("connect ska-3: {e}"));
+        client
+            .write_all(post_sse("ska-3").as_bytes())
+            .await
+            .unwrap_or_else(|e| panic!("write ska-3: {e}"));
+        let _ = read_until_contains(&mut client, "\"usage\"").await;
+    }
+    tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+
+    // Stream 4 must dial a fresh connection because stream 3 was discarded.
+    let s4 = raw_http_request(gw_addr, &post_sse("ska-4")).await;
+    assert!(s4.starts_with("HTTP/1.1 200 "), "{s4}");
+    assert_eq!(accepts.load(Ordering::SeqCst), 2);
+
+    let _ = tx.send(());
+    let _ = gw_task.await;
+    up_task.abort();
+}
