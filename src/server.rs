@@ -4,9 +4,9 @@ use crate::attestation::{
     RouteAttestationPayload, encode_route_attestation_header, sign_route_attestation,
 };
 use crate::billing::{
-    BillingError, BurstRpmLimiter, GatewayMode, MeteredLedger, PackLedger, PackWorkClass,
-    QuotaBackpressureState, QuotaWindowKind, StreamSlotGuard, estimate_worst_case_micros,
-    save_billing_snapshot_atomic, weighted_pack_micros,
+    BillingError, BurstRpmLimiter, GatewayMode, MeteredLedger, ModelPriceTable, PackLedger,
+    PackWorkClass, QuotaBackpressureState, QuotaWindowKind, StreamSlotGuard,
+    estimate_worst_case_micros, save_billing_snapshot_atomic, weighted_pack_micros,
 };
 use crate::canary::{
     CanaryProbeRecord, CanaryProbeSpec, CanaryProbeVerdict, CanaryScheduleConfig,
@@ -76,6 +76,7 @@ pub struct GatewayConfig {
     pub billing_state_path: Option<PathBuf>,
     pub tls_server_config: Option<Arc<rustls::ServerConfig>>,
     pub rpm_limiter: BurstRpmLimiter,
+    pub model_prices: ModelPriceTable,
     pub in_price_per_mtok_micros: u64,
     pub out_price_per_mtok_micros: u64,
 }
@@ -132,6 +133,15 @@ impl GatewayConfig {
         self.key_shards.key_for(tier)
     }
 
+    /// Returns `(in_price_per_mtok_micros, out_price_per_mtok_micros)` for `model_id`.
+    pub fn price_for_model(&self, model_id: &str) -> (u64, u64) {
+        self.model_prices.price_for(
+            model_id,
+            self.in_price_per_mtok_micros,
+            self.out_price_per_mtok_micros,
+        )
+    }
+
     /// Atomically persists the billing snapshot when `billing_state_path` is configured.
     pub fn persist_billing_snapshot(&self) {
         let Some(ref path) = self.billing_state_path else {
@@ -163,6 +173,8 @@ struct BlindSseStreamBody {
     tenant_id: String,
     idem_key: String,
     prefill_est: u64,
+    in_price_per_mtok_micros: u64,
+    out_price_per_mtok_micros: u64,
     work_class: PackWorkClass,
     _pack_guard: Option<StreamSlotGuard>,
 }
@@ -229,12 +241,12 @@ impl BlindSseStreamBody {
         });
         let uncached_in_tok = in_tok.saturating_sub(cached_tok);
         let cached_in_cost =
-            estimate_worst_case_micros(cached_tok, self.cfg.in_price_per_mtok_micros, 0, 0);
+            estimate_worst_case_micros(cached_tok, self.in_price_per_mtok_micros, 0, 0);
         let uncached_and_out_cost = estimate_worst_case_micros(
             uncached_in_tok,
-            self.cfg.in_price_per_mtok_micros,
+            self.in_price_per_mtok_micros,
             out_tok,
-            self.cfg.out_price_per_mtok_micros,
+            self.out_price_per_mtok_micros,
         );
         match self.mode {
             GatewayMode::Metered => {
@@ -555,13 +567,20 @@ async fn handle_request(
         if method != Method::GET {
             return Ok(method_not_allowed("GET"));
         }
-        let quarantined = cfg.health.is_quarantined(&cfg.upstream_provider);
-        let payload = cfg.metrics.render_prometheus(
-            &cfg.upstream_provider,
-            quarantined,
-            &cfg.metered,
-            &cfg.pack,
-        );
+        let mut providers = Vec::with_capacity(1 + cfg.fallback_upstreams.len());
+        providers.push((
+            cfg.upstream_provider.as_str(),
+            cfg.health.is_quarantined(&cfg.upstream_provider),
+        ));
+        for target in &cfg.fallback_upstreams {
+            providers.push((
+                target.provider.as_str(),
+                cfg.health.is_quarantined(&target.provider),
+            ));
+        }
+        let payload = cfg
+            .metrics
+            .render_prometheus_multi(&providers, &cfg.metered, &cfg.pack);
         let body = Full::new(Bytes::from(payload))
             .map_err(|never| match never {})
             .boxed();
@@ -603,7 +622,7 @@ async fn handle_request(
             .and_then(|v| v.to_str().ok())
             .and_then(|s| s.strip_prefix("Bearer "))
             .unwrap_or("");
-        let Some(tenant) = cfg.tenants.authenticate(bearer).cloned() else {
+        let Some(tenant) = cfg.tenants.authenticate(bearer) else {
             cfg.metrics.inc(&cfg.metrics.requests_unauthorized_total);
             return Ok(json_error(
                 StatusCode::UNAUTHORIZED,
@@ -736,7 +755,7 @@ async fn handle_request(
         .and_then(|v| v.to_str().ok())
         .and_then(|s| s.strip_prefix("Bearer "))
         .unwrap_or("");
-    let Some(tenant) = cfg.tenants.authenticate(bearer).cloned() else {
+    let Some(tenant) = cfg.tenants.authenticate(bearer) else {
         cfg.metrics.inc(&cfg.metrics.requests_unauthorized_total);
         return Ok(json_error(
             StatusCode::UNAUTHORIZED,
@@ -800,11 +819,19 @@ async fn handle_request(
         let cache_key = derive_prompt_cache_key(&cfg.hmac_secret, &tenant.tenant_id, &path);
         inject_prompt_cache_key(&raw_body, &cache_key)
     };
+    if !tenant.allows_model(&model_id) {
+        cfg.metrics.inc(&cfg.metrics.requests_model_denied_total);
+        return Ok(json_error(
+            StatusCode::FORBIDDEN,
+            "model not permitted for tenant",
+        ));
+    }
+    let (in_price_per_mtok_micros, out_price_per_mtok_micros) = cfg.price_for_model(&model_id);
     let worst_case = estimate_worst_case_micros(
         prefill_est,
-        cfg.in_price_per_mtok_micros,
+        in_price_per_mtok_micros,
         max_out,
-        cfg.out_price_per_mtok_micros,
+        out_price_per_mtok_micros,
     );
     let now = now_utc_secs();
     if let Some(max_rpm) = tenant.max_rpm
@@ -959,7 +986,7 @@ async fn handle_request(
                 cfg.metrics.inc(&cfg.metrics.requests_upstream_errors_total);
                 if tenant.mode == GatewayMode::Metered {
                     let prefill_cost =
-                        estimate_worst_case_micros(prefill_est, cfg.in_price_per_mtok_micros, 0, 0);
+                        estimate_worst_case_micros(prefill_est, in_price_per_mtok_micros, 0, 0);
                     if let Ok((charged, _)) = cfg.metered.settle(&idem_key, prefill_cost) {
                         cfg.metrics
                             .add(&cfg.metrics.metered_billed_micros_total, charged);
@@ -995,8 +1022,7 @@ async fn handle_request(
         .starts_with("text/event-stream");
     if is_sse {
         cfg.metrics.inc(&cfg.metrics.requests_sse_total);
-        let prefill_cost =
-            estimate_worst_case_micros(prefill_est, cfg.in_price_per_mtok_micros, 0, 0);
+        let prefill_cost = estimate_worst_case_micros(prefill_est, in_price_per_mtok_micros, 0, 0);
         let att_payload = RouteAttestationPayload {
             request_id,
             upstream_provider: sel_provider.clone(),
@@ -1020,6 +1046,8 @@ async fn handle_request(
             tenant_id: tenant.tenant_id,
             idem_key,
             prefill_est,
+            in_price_per_mtok_micros,
+            out_price_per_mtok_micros,
             work_class,
             _pack_guard: _pack_guard.take(),
         }
@@ -1054,7 +1082,7 @@ async fn handle_request(
             cfg.metrics.inc(&cfg.metrics.requests_upstream_errors_total);
             if tenant.mode == GatewayMode::Metered {
                 let prefill_cost =
-                    estimate_worst_case_micros(prefill_est, cfg.in_price_per_mtok_micros, 0, 0);
+                    estimate_worst_case_micros(prefill_est, in_price_per_mtok_micros, 0, 0);
                 if let Ok((charged, _)) = cfg.metered.settle(&idem_key, prefill_cost) {
                     cfg.metrics
                         .add(&cfg.metrics.metered_billed_micros_total, charged);
@@ -1077,12 +1105,12 @@ async fn handle_request(
         (prefill_est, est_out, 0)
     });
     let uncached_in_tok = in_tok.saturating_sub(cached_tok);
-    let cached_in_cost = estimate_worst_case_micros(cached_tok, cfg.in_price_per_mtok_micros, 0, 0);
+    let cached_in_cost = estimate_worst_case_micros(cached_tok, in_price_per_mtok_micros, 0, 0);
     let uncached_and_out_cost = estimate_worst_case_micros(
         uncached_in_tok,
-        cfg.in_price_per_mtok_micros,
+        in_price_per_mtok_micros,
         out_tok,
-        cfg.out_price_per_mtok_micros,
+        out_price_per_mtok_micros,
     );
     let (cost_micros, final_state, final_kind, final_reset) = match tenant.mode {
         GatewayMode::Metered => {

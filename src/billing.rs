@@ -171,6 +171,53 @@ struct MeteredState {
     idempotency_order: VecDeque<String>,
 }
 
+/// Per-model input and output pricing override in USD micros per 1M tokens.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ModelPrice {
+    pub in_price_per_mtok_micros: u64,
+    pub out_price_per_mtok_micros: u64,
+}
+
+/// Thread-safe hot-reloadable table of per-model pricing overrides.
+#[derive(Debug, Clone, Default)]
+pub struct ModelPriceTable {
+    inner: Arc<std::sync::RwLock<BTreeMap<String, ModelPrice>>>,
+}
+
+impl ModelPriceTable {
+    /// Creates an empty pricing override table.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Inserts or updates a pricing override for `model_id`.
+    pub fn insert(&self, model_id: impl Into<String>, price: ModelPrice) {
+        if let Ok(mut map) = self.inner.write() {
+            map.insert(model_id.into(), price);
+        }
+    }
+
+    /// Returns `(in_price_per_mtok_micros, out_price_per_mtok_micros)` for `model_id`,
+    /// falling back to the provided defaults when no override exists.
+    pub fn price_for(&self, model_id: &str, default_in: u64, default_out: u64) -> (u64, u64) {
+        if let Ok(map) = self.inner.read()
+            && let Some(p) = map.get(model_id)
+        {
+            return (p.in_price_per_mtok_micros, p.out_price_per_mtok_micros);
+        }
+        (default_in, default_out)
+    }
+
+    /// Atomically replaces all pricing overrides from `other` during live config reload.
+    pub fn replace_from(&self, other: &Self) {
+        let snapshot = other.inner.read().map(|m| m.clone()).unwrap_or_default();
+        if let Ok(mut map) = self.inner.write() {
+            *map = snapshot;
+        }
+    }
+}
+
 /// Atomic prepaid reservation ledger with `Idempotency-Key` deduplication and bill-on-disconnect.
 #[derive(Debug, Clone, Default)]
 pub struct MeteredLedger {
@@ -198,6 +245,30 @@ impl MeteredLedger {
             });
         acct.balance_micros = acct.balance_micros.saturating_add(amount_micros);
         Ok(acct.balance_micros)
+    }
+
+    /// Credits `amount_micros` only if `tenant_id` does not yet exist in the ledger.
+    /// Returns `Ok(true)` when a new account was created and credited.
+    pub fn credit_if_absent(
+        &self,
+        tenant_id: &str,
+        amount_micros: u64,
+    ) -> Result<bool, BillingError> {
+        let mut st = self
+            .inner
+            .lock()
+            .map_err(|_| BillingError::InternalLockPoisoned)?;
+        if st.accounts.contains_key(tenant_id) {
+            return Ok(false);
+        }
+        st.accounts.insert(
+            tenant_id.to_owned(),
+            MeteredAccount {
+                balance_micros: amount_micros,
+                reserved_micros: 0,
+            },
+        );
+        Ok(true)
     }
 
     /// Returns currently spendable (unreserved) balance in USD micros.

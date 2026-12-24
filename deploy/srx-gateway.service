@@ -9,6 +9,7 @@ User=srx-gateway
 Group=srx-gateway
 EnvironmentFile=/etc/srx-gateway/env
 ExecStart=/usr/local/bin/srx-gateway serve --config /etc/srx-gateway/gateway.json
+ExecReload=/bin/kill -HUP $MAINPID
 KillSignal=SIGTERM
 TimeoutStopSec=15
 Restart=on-failure

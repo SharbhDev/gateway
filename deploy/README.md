@@ -48,3 +48,4 @@ docker run --rm --read-only --cap-drop ALL --security-opt no-new-privileges \
 6. Validate the config with `srx-gateway check --config /etc/srx-gateway/gateway.json`.
 7. Copy `deploy/srx-gateway.service` to `/etc/systemd/system/srx-gateway.service`.
 8. Run `systemctl enable --now srx-gateway`.
+9. Reload tenant keys, model allowlists, and `model_prices` with zero downtime using `systemctl reload srx-gateway` (`SIGHUP`).

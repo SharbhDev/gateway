@@ -2,6 +2,15 @@
   "listen": "0.0.0.0:8787",
   "upstream_base_url": "https://router.huggingface.co",
   "upstream_provider": "hf-inference",
+  "fallback_upstreams": [
+    {
+      "provider": "secondary",
+      "base_url": "https://api.together.xyz",
+      "upstream_shards": {
+        "vetted": "SRX_GW_FALLBACK_VETTED"
+      }
+    }
+  ],
   "signing_key_id": "gw-prod-1",
   "signing_key_path": "/etc/srx-gateway/signing.key",
   "hmac_secret_env": "SRX_GW_HMAC_SECRET",
@@ -10,6 +19,16 @@
   "billing_state_path": "/var/lib/srx-gateway/billing-state.json",
   "in_price_per_mtok_micros": 300000,
   "out_price_per_mtok_micros": 1200000,
+  "model_prices": {
+    "deepseek-ai/DeepSeek-V3": {
+      "in_price_per_mtok_micros": 300000,
+      "out_price_per_mtok_micros": 1200000
+    },
+    "text-embedding-3-small": {
+      "in_price_per_mtok_micros": 20000,
+      "out_price_per_mtok_micros": 0
+    }
+  },
   "pack_caps": {
     "burst_micros": 500000,
     "rolling_5h_micros": 2500000,
@@ -27,7 +46,9 @@
       "mode": "metered",
       "risk_tier": "vetted",
       "zdr_contract_id": "dpa-2026-01",
-      "initial_credit_micros": 5000000
+      "initial_credit_micros": 5000000,
+      "max_rpm": 120,
+      "allowed_models": ["deepseek-ai/DeepSeek-V3", "text-embedding-3-small"]
     }
   ],
   "canary": {

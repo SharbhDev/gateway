@@ -6,7 +6,7 @@
 use gateway::canary::CanaryProbeVerdict;
 use gateway::config::{
     generate_signing_key_file, generate_tenant_token_file, load_gateway_config,
-    load_gateway_runtime, verifying_key_hex,
+    load_gateway_runtime, reload_live_policy, verifying_key_hex,
 };
 use gateway::server::{
     run_canary_probe_once, run_canary_probes_all, serve_tcp_with_shutdown, spawn_canary_scheduler,
@@ -95,6 +95,23 @@ async fn main() -> ExitCode {
             } else {
                 None
             };
+            #[cfg(unix)]
+            let reload_handle = {
+                let cfg_reload = Arc::clone(&cfg_arc);
+                let reload_path = path.clone();
+                tokio::spawn(async move {
+                    if let Ok(mut hup) =
+                        tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup())
+                    {
+                        while hup.recv().await.is_some() {
+                            match reload_live_policy(&cfg_reload, &reload_path) {
+                                Ok(()) => eprintln!("srx-gateway policy reloaded from SIGHUP"),
+                                Err(err) => eprintln!("error: SIGHUP policy reload failed: {err}"),
+                            }
+                        }
+                    }
+                })
+            };
             let tls_mode = if cfg_arc.tls_server_config.is_some() {
                 "enabled"
             } else {
@@ -106,6 +123,8 @@ async fn main() -> ExitCode {
             let serve_res =
                 serve_tcp_with_shutdown(listen, Arc::clone(&cfg_arc), shutdown_signal()).await;
             cfg_arc.persist_billing_snapshot();
+            #[cfg(unix)]
+            reload_handle.abort();
             if let Some(handle) = canary_handle {
                 handle.abort();
             }

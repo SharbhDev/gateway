@@ -13,9 +13,12 @@ pub struct GatewayMetrics {
     pub requests_sse_total: AtomicU64,
     pub requests_unauthorized_total: AtomicU64,
     pub requests_rate_limited_total: AtomicU64,
+    pub requests_model_denied_total: AtomicU64,
     pub requests_upstream_errors_total: AtomicU64,
     pub upstream_failovers_total: AtomicU64,
     pub passive_quarantines_total: AtomicU64,
+    pub config_reloads_total: AtomicU64,
+    pub config_reloads_failed_total: AtomicU64,
     pub metered_billed_micros_total: AtomicU64,
     pub pack_weighted_micros_total: AtomicU64,
     pub sse_disconnect_settlements_total: AtomicU64,
@@ -55,10 +58,19 @@ impl GatewayMetrics {
         metered: &MeteredLedger,
         pack: &PackLedger,
     ) -> String {
-        let provider = escape_label_value(upstream_provider);
+        self.render_prometheus_multi(&[(upstream_provider, quarantined)], metered, pack)
+    }
+
+    /// Renders all counters, ledger gauges, and per-provider quarantine gauges in Prometheus `0.0.4` format.
+    pub fn render_prometheus_multi(
+        &self,
+        providers: &[(&str, bool)],
+        metered: &MeteredLedger,
+        pack: &PackLedger,
+    ) -> String {
         let (metered_tenants, metered_balance, metered_reserved) = metered.snapshot_stats();
         let (_pack_tenants, pack_active_streams) = pack.snapshot_stats();
-        let mut out = String::with_capacity(1536);
+        let mut out = String::with_capacity(1920);
 
         let write_counter = |buf: &mut String, name: &str, help: &str, val: u64| {
             let _ = writeln!(buf, "# HELP {name} {help}");
@@ -104,6 +116,12 @@ impl GatewayMetrics {
         );
         write_counter(
             &mut out,
+            "srx_gateway_requests_model_denied_total",
+            "Total requests rejected with HTTP 403 by tenant model allowlist.",
+            self.requests_model_denied_total.load(Ordering::Relaxed),
+        );
+        write_counter(
+            &mut out,
             "srx_gateway_requests_upstream_errors_total",
             "Total upstream or quarantine errors returning HTTP 502 or 503.",
             self.requests_upstream_errors_total.load(Ordering::Relaxed),
@@ -119,6 +137,18 @@ impl GatewayMetrics {
             "srx_gateway_passive_quarantines_total",
             "Total upstream hosts passively quarantined after consecutive transport failures.",
             self.passive_quarantines_total.load(Ordering::Relaxed),
+        );
+        write_counter(
+            &mut out,
+            "srx_gateway_config_reloads_total",
+            "Total successful live policy reloads.",
+            self.config_reloads_total.load(Ordering::Relaxed),
+        );
+        write_counter(
+            &mut out,
+            "srx_gateway_config_reloads_failed_total",
+            "Total rejected live policy reload attempts.",
+            self.config_reloads_failed_total.load(Ordering::Relaxed),
         );
         write_counter(
             &mut out,
@@ -157,11 +187,14 @@ impl GatewayMetrics {
             "# HELP srx_gateway_upstream_quarantined Whether the upstream provider is quarantined by canary probes."
         );
         let _ = writeln!(out, "# TYPE srx_gateway_upstream_quarantined gauge");
-        let _ = writeln!(
-            out,
-            "srx_gateway_upstream_quarantined{{provider=\"{provider}\"}} {}",
-            u8::from(quarantined)
-        );
+        for &(raw_provider, is_quarantined) in providers {
+            let provider = escape_label_value(raw_provider);
+            let _ = writeln!(
+                out,
+                "srx_gateway_upstream_quarantined{{provider=\"{provider}\"}} {}",
+                u8::from(is_quarantined)
+            );
+        }
         let _ = writeln!(
             out,
             "# HELP srx_gateway_metered_tenants Number of metered tenant accounts tracked."

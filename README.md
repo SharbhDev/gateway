@@ -122,11 +122,17 @@ Both `spawn_canary_scheduler` and `srx-gateway canary-once` probe the primary an
 Optional `"max_rpm"` on each tenant entry enforces a sliding 60-second burst limit before charging balance or claiming stream slots.
 All `429 Too Many Requests` responses emit RFC 9110 `Retry-After`, `x-srx-limit-kind`, `x-srx-quota-state: red`, and `x-srx-quota-reset-at`.
 
+Optional `"model_prices"` overrides default input and output USD micros per million tokens for named models.
+Optional `"allowed_models"` on each tenant entry restricts access by exact model name and returns `403 Forbidden` (`srx_gateway_requests_model_denied_total`) before billing or RPM consumption.
+Send `SIGHUP` on Unix to reload tenant keys, `allowed_models`, and `model_prices` with zero downtime (`srx_gateway_config_reloads_total` and `srx_gateway_config_reloads_failed_total`).
+Invalid reload files fail closed and keep the active policy unchanged.
+Existing metered balances stay intact on reload; new metered tenants receive `initial_credit_micros`.
+
 ## Routes and Shutdown
 
 * `GET /healthz`: Liveness probe returning `{"status":"ok","quarantined":<bool>}`.
 * `GET /readyz`: Readiness probe returning `200 OK` when healthy and `503 Service Unavailable` when canary-quarantined.
-* `GET /metrics`: Zero-PII Prometheus `0.0.4` text endpoint reporting request counters, billed micros, active `pack` streams, quarantine gauge, and snapshot stats.
+* `GET /metrics`: Zero-PII Prometheus `0.0.4` text endpoint reporting request counters, billed micros, active `pack` streams, quarantine gauges for the primary and all fallbacks, reload counters, and snapshot stats.
 * `GET /v1/models`: Authenticated proxy to upstream model listings (rejects cookies, enforces quarantine, returns `x-srx-upstream-provider` and `x-srx-zdr-assurance`).
 * `POST /v1/chat/completions` and `POST /v1/responses`: Blind-streaming inference endpoints with zero-buffering `text/event-stream` SSE passthrough, live `pack` stream slot holding, automatic mid-stream `metered` bill-on-disconnect settlement, `usage` + `cached_tokens` billing, signed `x-srx-route-attestation`, and optional `x-srx-work-class: off_peak_batch` (`0.35x` weight in `pack` mode; cached input weighted at `0.1x`).
 * `POST /v1/embeddings`: Authenticated OpenAI-compatible embeddings proxy without `prompt_cache_key` mutation, with prompt-token billing, active failover, and signed `x-srx-route-attestation`.

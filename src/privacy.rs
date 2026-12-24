@@ -5,6 +5,7 @@ use hmac::{Hmac, KeyInit, Mac};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
+use std::sync::{Arc, RwLock};
 use subtle::ConstantTimeEq;
 use zeroize::Zeroizing;
 
@@ -28,12 +29,20 @@ pub struct TenantRecord {
     pub risk_tier: RiskTier,
     pub zdr_contract_id: String,
     pub max_rpm: Option<u32>,
+    pub allowed_models: Vec<String>,
 }
 
-/// In-memory tenant authenticator using constant-time SHA-256 comparisons.
+impl TenantRecord {
+    /// Returns `true` when `allowed_models` is empty or contains an exact match for `model_id`.
+    pub fn allows_model(&self, model_id: &str) -> bool {
+        self.allowed_models.is_empty() || self.allowed_models.iter().any(|m| m == model_id)
+    }
+}
+
+/// In-memory hot-reloadable tenant authenticator using constant-time SHA-256 comparisons.
 #[derive(Debug, Clone, Default)]
 pub struct TenantRegistry {
-    tenants: Vec<TenantRecord>,
+    tenants: Arc<RwLock<Vec<TenantRecord>>>,
 }
 
 impl TenantRegistry {
@@ -64,38 +73,63 @@ impl TenantRegistry {
         risk_tier: RiskTier,
         zdr_contract_id: &str,
     ) {
-        self.tenants.push(TenantRecord {
-            tenant_id: tenant_id.to_owned(),
-            key_sha256,
-            mode,
-            risk_tier,
-            zdr_contract_id: zdr_contract_id.to_owned(),
-            max_rpm: None,
-        });
+        if let Ok(mut list) = self.tenants.write() {
+            list.push(TenantRecord {
+                tenant_id: tenant_id.to_owned(),
+                key_sha256,
+                mode,
+                risk_tier,
+                zdr_contract_id: zdr_contract_id.to_owned(),
+                max_rpm: None,
+                allowed_models: Vec::new(),
+            });
+        }
     }
 
     /// Sets an optional per-tenant burst RPM cap for registered records matching `tenant_id`.
     pub fn set_tenant_max_rpm(&mut self, tenant_id: &str, max_rpm: Option<u32>) {
-        for record in &mut self.tenants {
-            if record.tenant_id == tenant_id {
-                record.max_rpm = max_rpm;
+        if let Ok(mut list) = self.tenants.write() {
+            for record in list.iter_mut() {
+                if record.tenant_id == tenant_id {
+                    record.max_rpm = max_rpm;
+                }
             }
         }
     }
 
+    /// Sets an exact-match model allowlist for registered records matching `tenant_id`.
+    pub fn set_tenant_allowed_models(&mut self, tenant_id: &str, allowed_models: Vec<String>) {
+        if let Ok(mut list) = self.tenants.write() {
+            for record in list.iter_mut() {
+                if record.tenant_id == tenant_id {
+                    record.allowed_models = allowed_models.clone();
+                }
+            }
+        }
+    }
+
+    /// Atomically replaces all tenant records from `other` during live policy reload.
+    pub fn replace_from(&self, other: &Self) {
+        let snapshot = other.tenants.read().map(|v| v.clone()).unwrap_or_default();
+        if let Ok(mut list) = self.tenants.write() {
+            *list = snapshot;
+        }
+    }
+
     /// Verifies a `srx_gw_*` bearer token in constant time across registered tenants.
-    pub fn authenticate(&self, bearer_token: &str) -> Option<&TenantRecord> {
+    pub fn authenticate(&self, bearer_token: &str) -> Option<TenantRecord> {
         if !bearer_token.starts_with("srx_gw_") || bearer_token.len() < 12 {
             return None;
         }
         let candidate: [u8; 32] = Sha256::digest(bearer_token.as_bytes()).into();
+        let list = self.tenants.read().ok()?;
         let mut matched: Option<&TenantRecord> = None;
-        for record in &self.tenants {
+        for record in list.iter() {
             if candidate.ct_eq(&record.key_sha256).unwrap_u8() == 1 {
                 matched = Some(record);
             }
         }
-        matched
+        matched.cloned()
     }
 }
 

@@ -1,7 +1,8 @@
 //! Fail-closed self-host JSON configuration loader and secret-env resolver for `srx-gateway`.
 
 use crate::billing::{
-    BurstRpmLimiter, GatewayMode, MeteredLedger, PackCaps, PackLedger, load_billing_snapshot,
+    BurstRpmLimiter, GatewayMode, MeteredLedger, ModelPrice, ModelPriceTable, PackCaps, PackLedger,
+    load_billing_snapshot,
 };
 use crate::canary::{CanaryScheduleConfig, HostHealthRegistry};
 use crate::metrics::GatewayMetrics;
@@ -88,6 +89,8 @@ pub struct GatewayFileConfig {
     pub in_price_per_mtok_micros: u64,
     pub out_price_per_mtok_micros: u64,
     #[serde(default)]
+    pub model_prices: BTreeMap<String, ModelPrice>,
+    #[serde(default)]
     pub pack_caps: PackCaps,
     pub tenants: Vec<TenantFileEntry>,
     pub upstream_shards: BTreeMap<RiskTier, String>,
@@ -117,6 +120,8 @@ pub struct TenantFileEntry {
     pub initial_credit_micros: u64,
     #[serde(default)]
     pub max_rpm: Option<u32>,
+    #[serde(default)]
+    pub allowed_models: Vec<String>,
 }
 
 fn check_no_symlink(path: &Path) -> Result<fs::Metadata, GatewayConfigError> {
@@ -484,6 +489,20 @@ where
             });
         }
         tenants.set_tenant_max_rpm(&entry.tenant_id, entry.max_rpm);
+        let mut allowed_models = Vec::with_capacity(entry.allowed_models.len());
+        for raw_model in &entry.allowed_models {
+            let trimmed = raw_model.trim();
+            if trimmed.is_empty() {
+                return Err(GatewayConfigError::InvalidConfig {
+                    detail: format!(
+                        "tenant '{}' allowed_models entries must not be empty",
+                        entry.tenant_id
+                    ),
+                });
+            }
+            allowed_models.push(trimmed.to_owned());
+        }
+        tenants.set_tenant_allowed_models(&entry.tenant_id, allowed_models);
         if entry.mode == GatewayMode::Metered
             && entry.initial_credit_micros > 0
             && !restored_metered_ids.contains(&entry.tenant_id)
@@ -573,6 +592,17 @@ where
         });
     }
 
+    let model_prices = ModelPriceTable::new();
+    for (raw_model, price) in &file_cfg.model_prices {
+        let trimmed = raw_model.trim();
+        if trimmed.is_empty() {
+            return Err(GatewayConfigError::InvalidConfig {
+                detail: "model_prices keys must not be empty".to_owned(),
+            });
+        }
+        model_prices.insert(trimmed, *price);
+    }
+
     let cfg = GatewayConfig {
         upstream_base_url: file_cfg.upstream_base_url,
         upstream_provider: file_cfg.upstream_provider,
@@ -589,10 +619,66 @@ where
         billing_state_path,
         tls_server_config,
         rpm_limiter: BurstRpmLimiter::new(),
+        model_prices,
         in_price_per_mtok_micros: file_cfg.in_price_per_mtok_micros,
         out_price_per_mtok_micros: file_cfg.out_price_per_mtok_micros,
     };
     Ok((listen, cfg, file_cfg.canary))
+}
+
+/// Validates `path` and atomically reloads tenant auth records, model allowlists, and model prices.
+/// Existing metered balances are preserved; newly added metered tenants receive `initial_credit_micros`.
+pub fn reload_live_policy_with_env<F>(
+    cfg: &GatewayConfig,
+    path: &Path,
+    env_lookup: F,
+) -> Result<(), GatewayConfigError>
+where
+    F: Fn(&str) -> Option<String>,
+{
+    let (_listen, new_cfg, _canary) = match load_gateway_runtime_with_env(path, env_lookup) {
+        Ok(triple) => triple,
+        Err(err) => {
+            cfg.metrics.inc(&cfg.metrics.config_reloads_failed_total);
+            return Err(err);
+        }
+    };
+    let balances = match new_cfg.metered.export_balances() {
+        Ok(b) => b,
+        Err(err) => {
+            cfg.metrics.inc(&cfg.metrics.config_reloads_failed_total);
+            return Err(GatewayConfigError::InvalidConfig {
+                detail: err.to_string(),
+            });
+        }
+    };
+    let mut created_any = false;
+    for (tenant_id, bal) in balances {
+        if bal > 0 {
+            match cfg.metered.credit_if_absent(&tenant_id, bal) {
+                Ok(true) => created_any = true,
+                Ok(false) => {}
+                Err(err) => {
+                    cfg.metrics.inc(&cfg.metrics.config_reloads_failed_total);
+                    return Err(GatewayConfigError::InvalidConfig {
+                        detail: err.to_string(),
+                    });
+                }
+            }
+        }
+    }
+    if created_any {
+        cfg.persist_billing_snapshot();
+    }
+    cfg.tenants.replace_from(&new_cfg.tenants);
+    cfg.model_prices.replace_from(&new_cfg.model_prices);
+    cfg.metrics.inc(&cfg.metrics.config_reloads_total);
+    Ok(())
+}
+
+/// Reloads tenant auth records, model allowlists, and model prices using process environment variables.
+pub fn reload_live_policy(cfg: &GatewayConfig, path: &Path) -> Result<(), GatewayConfigError> {
+    reload_live_policy_with_env(cfg, path, |k| std::env::var(k).ok())
 }
 
 /// Loads a self-hosted [`GatewayConfig`] and optional [`CanaryScheduleConfig`] from process env.
