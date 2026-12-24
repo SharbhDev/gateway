@@ -19,6 +19,9 @@ pub struct GatewayMetrics {
     pub passive_quarantines_total: AtomicU64,
     pub config_reloads_total: AtomicU64,
     pub config_reloads_failed_total: AtomicU64,
+    pub active_connections: AtomicU64,
+    pub upstream_latency_ms_sum: AtomicU64,
+    pub upstream_latency_ms_count: AtomicU64,
     pub metered_billed_micros_total: AtomicU64,
     pub pack_weighted_micros_total: AtomicU64,
     pub sse_disconnect_settlements_total: AtomicU64,
@@ -152,6 +155,18 @@ impl GatewayMetrics {
         );
         write_counter(
             &mut out,
+            "srx_gateway_upstream_latency_ms_sum",
+            "Cumulative upstream response-head latency in milliseconds.",
+            self.upstream_latency_ms_sum.load(Ordering::Relaxed),
+        );
+        write_counter(
+            &mut out,
+            "srx_gateway_upstream_latency_ms_count",
+            "Total upstream response-head attempts timed.",
+            self.upstream_latency_ms_count.load(Ordering::Relaxed),
+        );
+        write_counter(
+            &mut out,
             "srx_gateway_metered_billed_micros_total",
             "Cumulative metered USD micros settled.",
             self.metered_billed_micros_total.load(Ordering::Relaxed),
@@ -222,6 +237,16 @@ impl GatewayMetrics {
         );
         let _ = writeln!(out, "# TYPE srx_gateway_pack_active_streams gauge");
         let _ = writeln!(out, "srx_gateway_pack_active_streams {pack_active_streams}");
+        let _ = writeln!(
+            out,
+            "# HELP srx_gateway_active_connections Number of active client HTTP connections."
+        );
+        let _ = writeln!(out, "# TYPE srx_gateway_active_connections gauge");
+        let _ = writeln!(
+            out,
+            "srx_gateway_active_connections {}",
+            self.active_connections.load(Ordering::Relaxed)
+        );
 
         out
     }

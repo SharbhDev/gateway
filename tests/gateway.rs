@@ -3746,3 +3746,143 @@ async fn metrics_reports_quarantine_gauges_for_primary_and_all_fallbacks() {
     let _ = tx.send(());
     let _ = gw_task.await;
 }
+
+#[tokio::test]
+async fn graceful_shutdown_drains_inflight_request_and_records_upstream_latency_metrics() {
+    use gateway::billing::{BurstRpmLimiter, ModelPriceTable, PackCaps};
+    use gateway::server::serve_on_listener_with_drain;
+    use std::sync::atomic::Ordering;
+    use std::time::Duration;
+
+    let (started_tx, started_rx) = tokio::sync::oneshot::channel::<()>();
+    let (release_tx, release_rx) = tokio::sync::oneshot::channel::<()>();
+    let up_listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .unwrap_or_else(|e| panic!("bind up: {e}"));
+    let up_addr = up_listener
+        .local_addr()
+        .unwrap_or_else(|e| panic!("up addr: {e}"));
+    let up_task = tokio::spawn(async move {
+        if let Ok((mut tcp, _)) = up_listener.accept().await {
+            let mut buf = vec![0u8; 4096];
+            let _ = tcp.read(&mut buf).await;
+            let _ = started_tx.send(());
+            let _ = release_rx.await;
+            let body = r#"{"id":"drain","choices":[{"message":{"content":"drained-ok"}}],"usage":{"prompt_tokens":100,"completion_tokens":50}}"#;
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = tcp.write_all(resp.as_bytes()).await;
+        }
+    });
+
+    let mut tenants = TenantRegistry::new();
+    tenants.register_key(
+        "t-drain",
+        "srx_gw_drain_tok",
+        GatewayMode::Metered,
+        RiskTier::Vetted,
+        "dpa-drain",
+    );
+    let mut shards = UpstreamKeyShards::new();
+    shards.insert(RiskTier::Vetted, "upstream-drain-key".to_owned());
+    let metered = MeteredLedger::new();
+    metered
+        .credit("t-drain", 100_000)
+        .unwrap_or_else(|e| panic!("credit: {e}"));
+
+    let cfg = Arc::new(GatewayConfig {
+        upstream_base_url: format!("http://{up_addr}"),
+        upstream_provider: "primary".to_owned(),
+        fallback_upstreams: Vec::new(),
+        signing_key_id: "gw-drain".to_owned(),
+        signing_key: SigningKey::from_bytes(&[0x65u8; 32]),
+        hmac_secret: Zeroizing::new(b"0123456789abcdef-drain".to_vec()),
+        tenants,
+        key_shards: shards,
+        metered,
+        pack: PackLedger::new(PackCaps::default()),
+        health: HostHealthRegistry::new(),
+        metrics: Arc::new(GatewayMetrics::default()),
+        billing_state_path: None,
+        tls_server_config: None,
+        rpm_limiter: BurstRpmLimiter::new(),
+        model_prices: ModelPriceTable::new(),
+        in_price_per_mtok_micros: 300_000,
+        out_price_per_mtok_micros: 1_200_000,
+    });
+    let metrics_ref = Arc::clone(&cfg.metrics);
+
+    let gw_listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .unwrap_or_else(|e| panic!("bind gw: {e}"));
+    let gw_addr = gw_listener
+        .local_addr()
+        .unwrap_or_else(|e| panic!("gw addr: {e}"));
+    let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel::<()>();
+    let gw_task = tokio::spawn(serve_on_listener_with_drain(
+        gw_listener,
+        Arc::clone(&cfg),
+        async move {
+            let _ = shutdown_rx.await;
+        },
+        Duration::from_secs(3),
+    ));
+
+    let client_task = tokio::spawn(async move {
+        let body = r#"{"model":"m","messages":[{"role":"user","content":"hi"}]}"#;
+        let req = format!(
+            "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer srx_gw_drain_tok\r\nContent-Type: application/json\r\nX-Request-Id: drain-1\r\nIdempotency-Key: drain-1\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        raw_http_request(gw_addr, &req).await
+    });
+
+    started_rx
+        .await
+        .unwrap_or_else(|e| panic!("wait started: {e}"));
+    assert_eq!(metrics_ref.active_connections.load(Ordering::Acquire), 1);
+
+    // Trigger shutdown while request is in-flight; server must wait to drain.
+    let _ = shutdown_tx.send(());
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    assert!(
+        !gw_task.is_finished(),
+        "gateway exited before draining active request"
+    );
+
+    let _ = release_tx.send(());
+    let resp = client_task
+        .await
+        .unwrap_or_else(|e| panic!("join client: {e}"));
+    assert!(resp.starts_with("HTTP/1.1 200 "), "{resp}");
+    assert!(resp.contains("drained-ok"), "{resp}");
+
+    let serve_res = gw_task.await.unwrap_or_else(|e| panic!("join gw: {e}"));
+    assert!(serve_res.is_ok(), "unexpected serve error: {serve_res:?}");
+    assert_eq!(metrics_ref.active_connections.load(Ordering::Acquire), 0);
+    assert!(
+        metrics_ref
+            .upstream_latency_ms_count
+            .load(Ordering::Relaxed)
+            >= 1
+    );
+    assert!(metrics_ref.upstream_latency_ms_sum.load(Ordering::Relaxed) >= 20);
+
+    let rendered = metrics_ref.render_prometheus("primary", false, &cfg.metered, &cfg.pack);
+    assert!(
+        rendered.contains("srx_gateway_active_connections 0"),
+        "{rendered}"
+    );
+    assert!(
+        rendered.contains("srx_gateway_upstream_latency_ms_count 1"),
+        "{rendered}"
+    );
+    assert!(
+        rendered.contains("srx_gateway_upstream_latency_ms_sum "),
+        "{rendered}"
+    );
+
+    let _ = up_task.await;
+}

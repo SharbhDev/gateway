@@ -139,7 +139,8 @@ Existing metered balances stay intact on reload; new metered tenants receive `in
 * `POST /v1/chat/completions` and `POST /v1/responses`: Blind-streaming inference endpoints with zero-buffering `text/event-stream` SSE passthrough, live `pack` stream slot holding, automatic mid-stream `metered` bill-on-disconnect settlement, `usage` + `cached_tokens` billing, signed `x-srx-route-attestation`, and optional `x-srx-work-class: off_peak_batch` (`0.35x` weight in `pack` mode; cached input weighted at `0.1x`).
 * `POST /v1/embeddings`: Authenticated OpenAI-compatible embeddings proxy without `prompt_cache_key` mutation, with prompt-token billing, active failover, and signed `x-srx-route-attestation`.
 * Wrong HTTP methods return `405 Method Not Allowed` with an `Allow` header.
-* `srx-gateway serve` stops cleanly on `SIGINT` and `SIGTERM`, flushes the billing snapshot, and aborts the canary scheduler task.
+* `srx-gateway serve` stops cleanly on `SIGINT` and `SIGTERM`, drains in-flight connections for up to 5 seconds, flushes the billing snapshot off the Tokio workers, and aborts background tasks.
+* `srx-gateway serve` caps concurrent client connections at `1024`, runs `SIGHUP` reloads off the Tokio workers, and exposes `srx_gateway_active_connections` and `srx_gateway_upstream_latency_ms_{sum,count}` on `GET /metrics`.
 
 Run the verification suite:
 

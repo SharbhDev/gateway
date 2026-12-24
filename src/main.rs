@@ -4,9 +4,11 @@
 //! CLI entrypoint for `srx-gateway` (`SharbhDev/gateway`).
 
 use gateway::canary::CanaryProbeVerdict;
+#[cfg(unix)]
+use gateway::config::reload_live_policy;
 use gateway::config::{
     generate_signing_key_file, generate_tenant_token_file, load_gateway_config,
-    load_gateway_runtime, reload_live_policy, verifying_key_hex,
+    load_gateway_runtime, verifying_key_hex,
 };
 use gateway::server::{
     run_canary_probe_once, run_canary_probes_all, serve_tcp_with_shutdown, spawn_canary_scheduler,
@@ -104,9 +106,20 @@ async fn main() -> ExitCode {
                         tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup())
                     {
                         while hup.recv().await.is_some() {
-                            match reload_live_policy(&cfg_reload, &reload_path) {
-                                Ok(()) => eprintln!("srx-gateway policy reloaded from SIGHUP"),
-                                Err(err) => eprintln!("error: SIGHUP policy reload failed: {err}"),
+                            let cfg_job = Arc::clone(&cfg_reload);
+                            let path_job = reload_path.clone();
+                            match tokio::task::spawn_blocking(move || {
+                                reload_live_policy(&cfg_job, &path_job)
+                            })
+                            .await
+                            {
+                                Ok(Ok(())) => eprintln!("srx-gateway policy reloaded from SIGHUP"),
+                                Ok(Err(err)) => {
+                                    eprintln!("error: SIGHUP policy reload failed: {err}")
+                                }
+                                Err(err) => {
+                                    eprintln!("error: SIGHUP reload task join failed: {err}")
+                                }
                             }
                         }
                     }

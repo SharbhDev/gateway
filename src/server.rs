@@ -32,14 +32,23 @@ use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::task::{Context, Poll};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use zeroize::Zeroizing;
 
 const MAX_REQUEST_BODY_BYTES: usize = 16 * 1024 * 1024;
 const MAX_SSE_USAGE_LINE_BYTES: usize = 8 * 1024;
 const TLS_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 const UPSTREAM_TIMEOUT: Duration = Duration::from_secs(30);
+/// Maximum concurrent client TCP connections accepted simultaneously.
+pub const MAX_CONCURRENT_CONNECTIONS: usize = 1024;
+const DEFAULT_SHUTDOWN_DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
 static REQ_SEQ: AtomicU64 = AtomicU64::new(1);
+
+fn record_upstream_latency(metrics: &GatewayMetrics, started: Instant) {
+    let elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+    metrics.add(&metrics.upstream_latency_ms_sum, elapsed_ms);
+    metrics.inc(&metrics.upstream_latency_ms_count);
+}
 
 /// Secondary upstream target used for automatic canary-aware failover.
 #[derive(Clone)]
@@ -679,6 +688,7 @@ async fn handle_request(
                 last_before_err = Some("upstream key shard unavailable".to_owned());
                 continue;
             };
+            let t0 = Instant::now();
             match send_upstream_request(
                 &cand_base_url,
                 "GET",
@@ -690,6 +700,7 @@ async fn handle_request(
             .await
             {
                 Ok((status, content_type, resp_bytes)) => {
+                    record_upstream_latency(&cfg.metrics, t0);
                     if is_retryable_upstream_status(status) {
                         if cfg.health.record_connect_failure(&cand_provider) {
                             cfg.metrics.inc(&cfg.metrics.passive_quarantines_total);
@@ -967,6 +978,7 @@ async fn handle_request(
             last_before_err = Some("upstream key shard unavailable".to_owned());
             continue;
         };
+        let t0 = Instant::now();
         match send_upstream_head(
             &cand_base_url,
             "POST",
@@ -978,6 +990,7 @@ async fn handle_request(
         .await
         {
             Ok(resp) => {
+                record_upstream_latency(&cfg.metrics, t0);
                 if is_retryable_upstream_status(resp.status()) {
                     if cfg.health.record_connect_failure(&cand_provider) {
                         cfg.metrics.inc(&cfg.metrics.passive_quarantines_total);
@@ -1469,11 +1482,32 @@ pub fn spawn_canary_scheduler(
     })
 }
 
-/// Runs the blind-streaming `hyper 1.x` gateway server until `shutdown` resolves.
-pub async fn serve_on_listener_with_shutdown<F>(
+struct ActiveConnGuard {
+    metrics: Arc<GatewayMetrics>,
+    drain_notify: Arc<tokio::sync::Notify>,
+    _permit: tokio::sync::OwnedSemaphorePermit,
+}
+
+impl Drop for ActiveConnGuard {
+    fn drop(&mut self) {
+        if self
+            .metrics
+            .active_connections
+            .fetch_sub(1, Ordering::AcqRel)
+            == 1
+        {
+            self.drain_notify.notify_waiters();
+        }
+    }
+}
+
+/// Runs the blind-streaming `hyper 1.x` gateway server until `shutdown` resolves,
+/// capping concurrent connections and draining in-flight connections up to `drain_timeout`.
+pub async fn serve_on_listener_with_drain<F>(
     listener: tokio::net::TcpListener,
     cfg: Arc<GatewayConfig>,
     shutdown: F,
+    drain_timeout: Duration,
 ) -> Result<(), String>
 where
     F: std::future::Future<Output = ()> + Send,
@@ -1483,17 +1517,40 @@ where
         .tls_server_config
         .as_ref()
         .map(|s| tokio_rustls::TlsAcceptor::from(Arc::clone(s)));
+    let conn_sem = Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_CONNECTIONS));
+    let drain_notify = Arc::new(tokio::sync::Notify::new());
     loop {
-        let stream = tokio::select! {
+        let permit = tokio::select! {
             _ = &mut shutdown => break,
+            acquired = Arc::clone(&conn_sem).acquire_owned() => {
+                match acquired {
+                    Ok(p) => p,
+                    Err(_) => break,
+                }
+            }
+        };
+        let stream = tokio::select! {
+            _ = &mut shutdown => {
+                drop(permit);
+                break;
+            }
             accepted = listener.accept() => {
                 let (s, _peer) = accepted.map_err(|e| format!("accept failed: {e}"))?;
                 s
             }
         };
+        cfg.metrics
+            .active_connections
+            .fetch_add(1, Ordering::AcqRel);
+        let guard = ActiveConnGuard {
+            metrics: Arc::clone(&cfg.metrics),
+            drain_notify: Arc::clone(&drain_notify),
+            _permit: permit,
+        };
         let cfg_clone = Arc::clone(&cfg);
         let acceptor = tls_acceptor.clone();
         tokio::spawn(async move {
+            let _conn_guard = guard;
             let svc = service_fn(move |req| handle_request(req, Arc::clone(&cfg_clone)));
             if let Some(acc) = acceptor {
                 let Ok(Ok(tls_stream)) =
@@ -1513,7 +1570,31 @@ where
             }
         });
     }
+    if !drain_timeout.is_zero() {
+        let _ = tokio::time::timeout(drain_timeout, async {
+            loop {
+                let notified = drain_notify.notified();
+                if cfg.metrics.active_connections.load(Ordering::Acquire) == 0 {
+                    break;
+                }
+                notified.await;
+            }
+        })
+        .await;
+    }
     Ok(())
+}
+
+/// Runs the blind-streaming `hyper 1.x` gateway server until `shutdown` resolves.
+pub async fn serve_on_listener_with_shutdown<F>(
+    listener: tokio::net::TcpListener,
+    cfg: Arc<GatewayConfig>,
+    shutdown: F,
+) -> Result<(), String>
+where
+    F: std::future::Future<Output = ()> + Send,
+{
+    serve_on_listener_with_drain(listener, cfg, shutdown, DEFAULT_SHUTDOWN_DRAIN_TIMEOUT).await
 }
 
 /// Runs the blind-streaming `hyper 1.x` gateway server on an already-bound TCP listener.
