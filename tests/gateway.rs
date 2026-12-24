@@ -5264,3 +5264,153 @@ async fn final_upstream_error_status_releases_reservation_and_records_no_pack_us
     let _ = gw_task.await;
     up_task.abort();
 }
+
+#[tokio::test]
+async fn slow_upstream_response_head_times_out_once_without_quarantining_provider() {
+    use gateway::billing::{BurstRpmLimiter, BurstTpmLimiter, ModelPriceTable};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let slow_requests = Arc::new(AtomicUsize::new(0));
+    let slow_srv = Arc::clone(&slow_requests);
+    let slow_arrived = Arc::new(tokio::sync::Notify::new());
+    let arrived_srv = Arc::clone(&slow_arrived);
+    let up_listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .unwrap_or_else(|e| panic!("bind upstream: {e}"));
+    let up_addr = up_listener
+        .local_addr()
+        .unwrap_or_else(|e| panic!("upstream addr: {e}"));
+    let up_task = tokio::spawn(async move {
+        while let Ok((mut tcp, _)) = up_listener.accept().await {
+            let slow = Arc::clone(&slow_srv);
+            let arrived = Arc::clone(&arrived_srv);
+            tokio::spawn(async move {
+                loop {
+                    let mut buf = vec![0u8; 8192];
+                    let n = tcp.read(&mut buf).await.unwrap_or(0);
+                    if n == 0 {
+                        return;
+                    }
+                    let req = String::from_utf8_lossy(&buf[..n]).to_ascii_lowercase();
+                    if req.contains("x-request-id: slow-") {
+                        // A long non-streaming completion: no response head before the timeout.
+                        slow.fetch_add(1, Ordering::SeqCst);
+                        arrived.notify_one();
+                        std::future::pending::<()>().await;
+                    }
+                    let body = r#"{"id":"fast","choices":[],"usage":{"prompt_tokens":10,"completion_tokens":5}}"#;
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: keep-alive\r\n\r\n{body}",
+                        body.len()
+                    );
+                    if tcp.write_all(resp.as_bytes()).await.is_err() {
+                        return;
+                    }
+                }
+            });
+        }
+    });
+
+    let sk = SigningKey::from_bytes(&[0x3cu8; 32]);
+    let mut tenants = TenantRegistry::new();
+    tenants.register_key(
+        "t-slow",
+        "srx_gw_slow_tenant",
+        GatewayMode::Metered,
+        RiskTier::Vetted,
+        "dpa-slow",
+    );
+    tenants.register_key(
+        "t-other",
+        "srx_gw_other_tenant",
+        GatewayMode::Metered,
+        RiskTier::Vetted,
+        "dpa-slow",
+    );
+    let mut key_shards = UpstreamKeyShards::new();
+    key_shards.insert(RiskTier::Vetted, "upstream-slow-key".to_owned());
+    let metered = MeteredLedger::new();
+    for tenant in ["t-slow", "t-other"] {
+        metered
+            .credit(tenant, 1_000_000)
+            .unwrap_or_else(|e| panic!("credit: {e}"));
+    }
+    let health = HostHealthRegistry::new();
+    let health_check = health.clone();
+    let cfg = Arc::new(GatewayConfig {
+        upstream_base_url: format!("http://{up_addr}"),
+        upstream_provider: "primary".to_owned(),
+        signing_key_id: "gw-slow".to_owned(),
+        signing_key: sk,
+        hmac_secret: Zeroizing::new(b"0123456789abcdef-slow-hmac".to_vec()),
+        tenants,
+        key_shards,
+        metered,
+        pack: PackLedger::new(PackCaps::default()),
+        health,
+        metrics: Arc::new(GatewayMetrics::default()),
+        billing_state_path: None,
+        tls_server_config: None,
+        rpm_limiter: BurstRpmLimiter::new(),
+        tpm_limiter: BurstTpmLimiter::new(),
+        fallback_upstreams: Vec::new(),
+        model_prices: ModelPriceTable::new(),
+        in_price_per_mtok_micros: 1_000_000,
+        out_price_per_mtok_micros: 2_000_000,
+    });
+
+    let gw_listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .unwrap_or_else(|e| panic!("bind gw: {e}"));
+    let gw_addr = gw_listener
+        .local_addr()
+        .unwrap_or_else(|e| panic!("gw addr: {e}"));
+    let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+    let gw_task = tokio::spawn(serve_on_listener_with_shutdown(gw_listener, cfg, async {
+        let _ = rx.await;
+    }));
+
+    let send_chat = |token: &'static str, req_id: &'static str| async move {
+        let body = r#"{"model":"m","stream":false,"max_tokens":64,"messages":[{"role":"user","content":"hi"}]}"#;
+        let req = format!(
+            "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {token}\r\nContent-Type: application/json\r\nX-Request-Id: {req_id}\r\nIdempotency-Key: {req_id}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        let mut s = tokio::net::TcpStream::connect(gw_addr)
+            .await
+            .unwrap_or_else(|e| panic!("connect gw: {e}"));
+        s.write_all(req.as_bytes())
+            .await
+            .unwrap_or_else(|e| panic!("write gw: {e}"));
+        let mut resp = String::new();
+        let _ = s.read_to_string(&mut resp).await;
+        resp
+    };
+
+    // Given: a pooled keep-alive connection to the provider.
+    let warm = send_chat("srx_gw_other_tenant", "warm-1").await;
+    assert!(warm.starts_with("HTTP/1.1 200 "), "{warm}");
+
+    // When: one tenant sends three completions that outlast the response-head timeout.
+    for req_id in ["slow-1", "slow-2", "slow-3"] {
+        let pending = tokio::spawn(send_chat("srx_gw_slow_tenant", req_id));
+        slow_arrived.notified().await;
+        tokio::time::pause();
+        tokio::time::advance(std::time::Duration::from_secs(31)).await;
+        tokio::time::resume();
+        let resp = pending
+            .await
+            .unwrap_or_else(|e| panic!("{req_id} task: {e}"));
+        assert!(resp.starts_with("HTTP/1.1 504 "), "{req_id}: {resp}");
+    }
+
+    // Then: each slow request reached the provider once, and the provider still serves others.
+    assert_eq!(slow_requests.load(Ordering::SeqCst), 3);
+    assert!(!health_check.is_quarantined("primary"));
+    let after = send_chat("srx_gw_other_tenant", "after-1").await;
+    assert!(after.starts_with("HTTP/1.1 200 "), "{after}");
+
+    let _ = tx.send(());
+    let _ = gw_task.await;
+    up_task.abort();
+}

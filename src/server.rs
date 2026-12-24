@@ -1018,6 +1018,12 @@ async fn handle_request(
                     }
                     last_before_err = Some(msg);
                 }
+                Err(UpstreamPostError::ResponseTimeout) => {
+                    if cfg.health.record_connect_failure(&cand_provider) {
+                        cfg.metrics.inc(&cfg.metrics.passive_quarantines_total);
+                    }
+                    last_before_err = Some("upstream response timed out".to_owned());
+                }
                 Err(UpstreamPostError::BodyInterrupted) => {
                     cfg.metrics.inc(&cfg.metrics.requests_upstream_errors_total);
                     return Ok(json_error(
@@ -1328,6 +1334,16 @@ async fn handle_request(
                 }
                 last_before_err = Some(msg);
             }
+            Err(UpstreamPostError::ResponseTimeout) => {
+                cfg.metrics.inc(&cfg.metrics.requests_upstream_errors_total);
+                if tenant.mode == GatewayMode::Metered {
+                    let _ = cfg.metered.settle(&idem_key, 0);
+                }
+                return Ok(json_error(
+                    StatusCode::GATEWAY_TIMEOUT,
+                    "upstream response timed out",
+                ));
+            }
             Err(UpstreamPostError::BodyInterrupted) => {
                 cfg.metrics.inc(&cfg.metrics.requests_upstream_errors_total);
                 if tenant.mode == GatewayMode::Metered {
@@ -1569,6 +1585,9 @@ fn is_retryable_upstream_status(status: StatusCode) -> bool {
 
 enum UpstreamPostError {
     BeforeResponse(String),
+    /// The upstream accepted the request but sent no response head in time. This depends on
+    /// the request (for example a long non-streaming completion), so it is not a host failure.
+    ResponseTimeout,
     BodyInterrupted,
 }
 
@@ -1758,20 +1777,25 @@ async fn send_upstream_head(
         let ready_ok = tokio::time::timeout(UPSTREAM_TIMEOUT, sender.ready())
             .await
             .is_ok_and(|r| r.is_ok());
-        if ready_ok
-            && let Ok(Ok(up_resp)) =
-                tokio::time::timeout(UPSTREAM_TIMEOUT, sender.send_request(req)).await
-        {
-            if let Some(m) = metrics {
-                m.inc(&m.upstream_pool_hits_total);
+        if ready_ok {
+            match tokio::time::timeout(UPSTREAM_TIMEOUT, sender.send_request(req)).await {
+                Ok(Ok(up_resp)) => {
+                    if let Some(m) = metrics {
+                        m.inc(&m.upstream_pool_hits_total);
+                    }
+                    let keep_alive = !response_requests_close(&up_resp);
+                    return Ok(UpstreamHead {
+                        resp: up_resp,
+                        sender,
+                        origin_key,
+                        keep_alive,
+                    });
+                }
+                // Stale keep-alive socket: redial below.
+                Ok(Err(_)) => {}
+                // The upstream has the request; sending it again would duplicate the work.
+                Err(_) => return Err(UpstreamPostError::ResponseTimeout),
             }
-            let keep_alive = !response_requests_close(&up_resp);
-            return Ok(UpstreamHead {
-                resp: up_resp,
-                sender,
-                origin_key,
-                keep_alive,
-            });
         }
     }
 
@@ -1779,7 +1803,7 @@ async fn send_upstream_head(
     let req = build_upstream_request(method, &up_path, &authority, api_key, body, request_id)?;
     let up_resp = tokio::time::timeout(UPSTREAM_TIMEOUT, sender.send_request(req))
         .await
-        .map_err(|_| UpstreamPostError::BeforeResponse("upstream send timed out".to_owned()))?
+        .map_err(|_| UpstreamPostError::ResponseTimeout)?
         .map_err(|_| UpstreamPostError::BeforeResponse("upstream send failed".to_owned()))?;
     if let Some(m) = metrics {
         m.inc(&m.upstream_pool_misses_total);
