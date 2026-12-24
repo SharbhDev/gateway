@@ -40,6 +40,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use zeroize::Zeroizing;
 
 const MAX_REQUEST_BODY_BYTES: usize = 16 * 1024 * 1024;
+const MAX_UPSTREAM_RESPONSE_BYTES: usize = 32 * 1024 * 1024;
 const MAX_SSE_USAGE_LINE_BYTES: usize = 8 * 1024;
 const TLS_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 const UPSTREAM_TIMEOUT: Duration = Duration::from_secs(30);
@@ -572,6 +573,12 @@ fn build_rustls_config() -> Result<Arc<rustls::ClientConfig>, String> {
 }
 
 fn parse_upstream_url(raw: &str) -> Result<(bool, String, u16, String), String> {
+    if raw
+        .bytes()
+        .any(|b| b <= 0x20 || b == 0x7f || b == b'\\' || b == b'?' || b == b'#')
+    {
+        return Err("upstream URL contains disallowed characters".to_owned());
+    }
     let trimmed = raw.strip_suffix('/').unwrap_or(raw);
     let (is_tls, rest) = if let Some(r) = trimmed.strip_prefix("https://") {
         (true, r)
@@ -584,6 +591,9 @@ fn parse_upstream_url(raw: &str) -> Result<(bool, String, u16, String), String> 
         Some(idx) => rest.split_at(idx),
         None => (rest, ""),
     };
+    if authority.contains('@') {
+        return Err("upstream URL must not contain userinfo".to_owned());
+    }
     let (host, port) = if authority.starts_with('[') {
         let end = authority
             .find(']')
@@ -611,6 +621,9 @@ fn parse_upstream_url(raw: &str) -> Result<(bool, String, u16, String), String> 
     };
     if host.is_empty() {
         return Err("upstream host must not be empty".to_owned());
+    }
+    if port == 0 {
+        return Err("upstream port must not be zero".to_owned());
     }
     Ok((is_tls, host, port, prefix.to_owned()))
 }
@@ -1434,14 +1447,14 @@ async fn handle_request(
     }
 
     let resp_bytes =
-        match tokio::time::timeout(UPSTREAM_BODY_TIMEOUT, up_resp.into_body().collect()).await {
-            Ok(Ok(collected)) => {
+        match collect_bounded_body(up_resp.into_body(), MAX_UPSTREAM_RESPONSE_BYTES).await {
+            Ok(bytes) => {
                 if up_keep_alive {
                     pool.put(up_origin_key, up_sender);
                 }
-                collected.to_bytes()
+                bytes
             }
-            Ok(Err(_)) | Err(_) => {
+            Err(()) => {
                 // Bill-on-disconnect: settle consumed prefill estimate even on interrupted body.
                 cfg.metrics.inc(&cfg.metrics.requests_upstream_errors_total);
                 if tenant.mode == GatewayMode::Metered {
@@ -1616,11 +1629,9 @@ async fn send_upstream_request(
         .and_then(|v| v.to_str().ok())
         .unwrap_or("application/json")
         .to_owned();
-    let resp_bytes =
-        match tokio::time::timeout(UPSTREAM_BODY_TIMEOUT, head.resp.into_body().collect()).await {
-            Ok(Ok(collected)) => collected.to_bytes(),
-            Ok(Err(_)) | Err(_) => return Err(UpstreamPostError::BodyInterrupted),
-        };
+    let resp_bytes = collect_bounded_body(head.resp.into_body(), MAX_UPSTREAM_RESPONSE_BYTES)
+        .await
+        .map_err(|()| UpstreamPostError::BodyInterrupted)?;
     if head.keep_alive
         && let Some(p) = pool
     {
@@ -2104,4 +2115,53 @@ where
 /// Binds `addr` and runs the blind-streaming gateway server.
 pub async fn serve_tcp(addr: SocketAddr, cfg: Arc<GatewayConfig>) -> Result<(), String> {
     serve_tcp_with_shutdown(addr, cfg, std::future::pending()).await
+}
+
+async fn collect_bounded_body<B>(body: B, max_bytes: usize) -> Result<Bytes, ()>
+where
+    B: Body,
+    B::Error: Into<Box<dyn std::error::Error + Send + Sync>>,
+{
+    let limited = Limited::new(body, max_bytes);
+    match tokio::time::timeout(UPSTREAM_BODY_TIMEOUT, limited.collect()).await {
+        Ok(Ok(collected)) => Ok(collected.to_bytes()),
+        Ok(Err(_)) | Err(_) => Err(()),
+    }
+}
+
+#[cfg(test)]
+mod hardening_tests {
+    use super::{collect_bounded_body, is_safe_upstream_url, parse_upstream_url};
+    use bytes::Bytes;
+    use http_body_util::Full;
+
+    #[test]
+    fn parse_upstream_url_rejects_userinfo_query_fragment_control_and_zero_port() {
+        for bad in [
+            "https://user:pass@api.example.com/v1",
+            "http://evil.com@127.0.0.1:8080",
+            "https://api.example.com/v1?foo=bar",
+            "https://api.example.com/v1#frag",
+            "https://api.example.com/v1\r\nX-Injected: 1",
+            "https://api.example.com/v1\n",
+            "https://api.example.com/v1 ",
+            "https://api.example.com\\evil",
+            "http://127.0.0.1:0",
+            "http://[::1]:0/v1",
+        ] {
+            assert!(parse_upstream_url(bad).is_err(), "expected reject: {bad}");
+            assert!(!is_safe_upstream_url(bad), "expected unsafe: {bad}");
+        }
+        assert!(parse_upstream_url("https://api.example.com/v1").is_ok());
+        assert!(parse_upstream_url("http://[::1]:8080/v1").is_ok());
+    }
+
+    #[tokio::test]
+    async fn collect_bounded_body_enforces_byte_limit() {
+        let ok = collect_bounded_body(Full::new(Bytes::from_static(b"hello")), 5).await;
+        assert_eq!(ok, Ok(Bytes::from_static(b"hello")));
+
+        let too_big = collect_bounded_body(Full::new(Bytes::from_static(b"hello!")), 5).await;
+        assert!(too_big.is_err());
+    }
 }
