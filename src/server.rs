@@ -8,6 +8,7 @@ use crate::billing::{
     PackWorkClass, QuotaBackpressureState, QuotaWindowKind, StreamSlotGuard,
     estimate_worst_case_micros, save_billing_snapshot_atomic, weighted_pack_micros,
 };
+use crate::billing_writer::BillingStateFile;
 use crate::canary::{
     CanaryProbeRecord, CanaryProbeSpec, CanaryProbeVerdict, CanaryScheduleConfig,
     HostHealthRegistry, evaluate_canary_response, extract_assistant_content,
@@ -27,7 +28,6 @@ use hyper::{Method, Request, Response, StatusCode};
 use hyper_util::rt::TokioIo;
 use rustls::pki_types::ServerName;
 use std::net::SocketAddr;
-use std::path::PathBuf;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -73,7 +73,7 @@ pub struct GatewayConfig {
     pub pack: PackLedger,
     pub health: HostHealthRegistry,
     pub metrics: Arc<GatewayMetrics>,
-    pub billing_state_path: Option<PathBuf>,
+    pub billing_state_path: Option<BillingStateFile>,
     pub tls_server_config: Option<Arc<rustls::ServerConfig>>,
     pub rpm_limiter: BurstRpmLimiter,
     pub model_prices: ModelPriceTable,
@@ -142,12 +142,34 @@ impl GatewayConfig {
         )
     }
 
-    /// Atomically persists the billing snapshot when `billing_state_path` is configured.
-    pub fn persist_billing_snapshot(&self) {
-        let Some(ref path) = self.billing_state_path else {
+    /// Schedules an atomic billing snapshot write when `billing_state_path` is configured.
+    ///
+    /// Returns at once. The single background writer persists the latest ledger state off
+    /// the Tokio workers and coalesces bursts. Failed writes count in
+    /// `billing_snapshots_failed_total`; the next request schedules a new write.
+    pub fn persist_billing_snapshot(self: &Arc<Self>) {
+        let Some(ref file) = self.billing_state_path else {
             return;
         };
-        match save_billing_snapshot_atomic(path, &self.metered, &self.pack, now_utc_secs()) {
+        let cfg = Arc::clone(self);
+        file.request_write(move || cfg.write_billing_snapshot_now());
+    }
+
+    /// Writes the latest billing snapshot and waits for that write to finish (shutdown flush).
+    pub async fn flush_billing_snapshot(self: &Arc<Self>) {
+        let Some(ref file) = self.billing_state_path else {
+            return;
+        };
+        let cfg = Arc::clone(self);
+        file.flush(move || cfg.write_billing_snapshot_now()).await;
+    }
+
+    /// Blocking snapshot write; only called from the [`BillingStateFile`] writer job.
+    fn write_billing_snapshot_now(&self) {
+        let Some(ref file) = self.billing_state_path else {
+            return;
+        };
+        match save_billing_snapshot_atomic(file.path(), &self.metered, &self.pack, now_utc_secs()) {
             Ok(()) => self
                 .metrics
                 .inc(&self.metrics.billing_snapshots_saved_total),

@@ -103,6 +103,8 @@ srx-gateway canary-once --config ./gateway.json
 ```
 
 Optional `"billing_state_path"` in `gateway.json` saves `metered` balances and active 30-day `pack` usage events atomically with mode `0600`.
+One background writer saves the snapshot off the request path on the Tokio blocking pool and coalesces bursts into one write of the latest state.
+A failed write increments `srx_gateway_billing_snapshots_failed_total`; the next billed request schedules a new write.
 On restart, `srx-gateway` loads persisted balances and skips `initial_credit_micros` for restored `metered` tenants.
 
 Optional `"tls_cert_path"` and `"tls_key_path"` enable native `tokio-rustls` TLS termination.

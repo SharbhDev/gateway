@@ -1752,6 +1752,7 @@ async fn billing_ledger_snapshot_persists_across_config_reload_without_double_cr
     let metrics1 = Arc::clone(&cfg1.metrics);
     let metered1 = cfg1.metered.clone();
     let cfg1_arc = Arc::new(cfg1);
+    let cfg1_flush = Arc::clone(&cfg1_arc);
 
     let gw_listener = tokio::net::TcpListener::bind("127.0.0.1:0")
         .await
@@ -1792,11 +1793,13 @@ async fn billing_ledger_snapshot_persists_across_config_reload_without_double_cr
         .available_micros("p-metered")
         .unwrap_or_else(|e| panic!("avail1: {e}"));
     assert_eq!(post_spend_avail, 496_000);
+    // Snapshot writes run on a background writer and coalesce, so wait for the latest one.
+    cfg1_flush.flush_billing_snapshot().await;
     assert!(
         metrics1
             .billing_snapshots_saved_total
             .load(std::sync::atomic::Ordering::Relaxed)
-            >= 2
+            >= 1
     );
     assert!(state_path.exists());
     #[cfg(unix)]
@@ -1835,6 +1838,158 @@ async fn billing_ledger_snapshot_persists_across_config_reload_without_double_cr
         .unwrap_or_else(|e| panic!("pack2: {e}"))
         .remaining_micros;
     assert_eq!(reloaded_pack_rem, 96_000);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn concurrent_requests_leave_final_billing_snapshot_equal_to_ledger_and_reload_it() {
+    const REQUESTS: usize = 24;
+    let dir =
+        std::env::temp_dir().join(format!("srx_gw_billing_concurrent_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap_or_else(|e| panic!("mkdir: {e}"));
+    let state_path = dir.join("billing-state.json");
+    let cfg_path = dir.join("gateway.json");
+    let key_path = dir.join("signing.key");
+    std::fs::write(&key_path, format!("{}\n", "45".repeat(32)))
+        .unwrap_or_else(|e| panic!("write key: {e}"));
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&key_path, std::fs::Permissions::from_mode(0o600))
+            .unwrap_or_else(|e| panic!("chmod key: {e}"));
+    }
+
+    let up_listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .unwrap_or_else(|e| panic!("bind up: {e}"));
+    let up_addr = up_listener
+        .local_addr()
+        .unwrap_or_else(|e| panic!("up addr: {e}"));
+    let up_srv = tokio::spawn(async move {
+        loop {
+            let Ok((mut sock, _)) = up_listener.accept().await else {
+                return;
+            };
+            tokio::spawn(async move {
+                let mut buf = vec![0u8; 4096];
+                let _ = sock.read(&mut buf).await;
+                let body = r#"{"id":"ok","choices":[{"message":{"content":"hi"}}],"usage":{"prompt_tokens":100,"completion_tokens":50}}"#;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+            });
+        }
+    });
+
+    let mut upstream_shards = BTreeMap::new();
+    upstream_shards.insert(RiskTier::Vetted, "CONC_UP_KEY".to_owned());
+    let file_cfg = GatewayFileConfig {
+        listen: "127.0.0.1:0".to_owned(),
+        upstream_base_url: format!("http://{up_addr}"),
+        upstream_provider: "together".to_owned(),
+        fallback_upstreams: Vec::new(),
+        signing_key_id: "gw-conc".to_owned(),
+        signing_key_path: Some(key_path.display().to_string()),
+        signing_key_hex_env: None,
+        hmac_secret_env: "CONC_HMAC".to_owned(),
+        in_price_per_mtok_micros: 1_000_000,
+        out_price_per_mtok_micros: 2_000_000,
+        model_prices: BTreeMap::new(),
+        pack_caps: PackCaps::default(),
+        tenants: vec![TenantFileEntry {
+            tenant_id: "c-metered".to_owned(),
+            key_sha256: None,
+            token_env: Some("CONC_METERED_TOK".to_owned()),
+            mode: GatewayMode::Metered,
+            risk_tier: RiskTier::Vetted,
+            zdr_contract_id: "dpa-cm".to_owned(),
+            initial_credit_micros: 10_000_000,
+            max_rpm: None,
+            allowed_models: Vec::new(),
+        }],
+        upstream_shards,
+        billing_state_path: Some(state_path.display().to_string()),
+        tls_cert_path: None,
+        tls_key_path: None,
+        canary: None,
+    };
+    std::fs::write(
+        &cfg_path,
+        serde_json::to_string_pretty(&file_cfg).unwrap_or_default(),
+    )
+    .unwrap_or_else(|e| panic!("write cfg: {e}"));
+    let env_fn = |k: &str| match k {
+        "CONC_HMAC" => Some("0123456789abcdef-conc-hmac".to_owned()),
+        "CONC_UP_KEY" => Some("up_conc_secret".to_owned()),
+        "CONC_METERED_TOK" => Some("srx_gw_conc_metered".to_owned()),
+        _ => None,
+    };
+    let (_, cfg, _) =
+        load_gateway_runtime_with_env(&cfg_path, env_fn).unwrap_or_else(|e| panic!("load1: {e}"));
+    let cfg = Arc::new(cfg);
+
+    let gw_listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .unwrap_or_else(|e| panic!("bind gw: {e}"));
+    let gw_addr = gw_listener
+        .local_addr()
+        .unwrap_or_else(|e| panic!("gw addr: {e}"));
+    let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+    let gw_task = tokio::spawn(serve_on_listener_with_shutdown(
+        gw_listener,
+        Arc::clone(&cfg),
+        async move {
+            let _ = rx.await;
+        },
+    ));
+
+    let req_body = r#"{"model":"m","max_tokens":200,"messages":[{"role":"user","content":"hi"}]}"#;
+    let req = format!(
+        "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer srx_gw_conc_metered\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{req_body}",
+        req_body.len()
+    );
+    let mut clients = Vec::new();
+    for _ in 0..REQUESTS {
+        let req = req.clone();
+        clients.push(tokio::spawn(async move {
+            raw_http_request(gw_addr, &req).await
+        }));
+    }
+    for c in clients {
+        let resp = c.await.unwrap_or_else(|e| panic!("client: {e}"));
+        assert!(resp.starts_with("HTTP/1.1 200 "), "{resp}");
+    }
+    let _ = tx.send(());
+    let _ = gw_task.await;
+    up_srv.abort();
+    cfg.flush_billing_snapshot().await;
+
+    let final_balances = cfg
+        .metered
+        .export_balances()
+        .unwrap_or_else(|e| panic!("export: {e}"));
+    let expected_avail = 10_000_000 - REQUESTS as u64 * 200;
+    assert_eq!(
+        final_balances.get("c-metered").copied(),
+        Some(expected_avail)
+    );
+    let on_disk = gateway::billing::load_billing_snapshot(&state_path)
+        .unwrap_or_else(|e| panic!("load snapshot: {e}"))
+        .unwrap_or_else(|| panic!("snapshot file missing"));
+    assert_eq!(on_disk.metered_balances_micros, final_balances);
+
+    let (_, cfg2, _) =
+        load_gateway_runtime_with_env(&cfg_path, env_fn).unwrap_or_else(|e| panic!("load2: {e}"));
+    assert_eq!(
+        cfg2.metered
+            .available_micros("c-metered")
+            .unwrap_or_else(|e| panic!("avail2: {e}")),
+        expected_avail
+    );
 
     let _ = std::fs::remove_dir_all(&dir);
 }
