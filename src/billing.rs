@@ -14,6 +14,57 @@ pub const BILLING_SNAPSHOT_SCHEMA_VERSION: u32 = 1;
 const MAX_BILLING_SNAPSHOT_BYTES: usize = 16 * 1024 * 1024;
 static SNAPSHOT_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
+#[cfg(any(
+    target_os = "macos",
+    target_os = "freebsd",
+    target_os = "openbsd",
+    target_os = "netbsd",
+    target_os = "dragonfly"
+))]
+const UNIX_O_NOFOLLOW: i32 = 0x0100;
+#[cfg(all(target_os = "linux", any(target_arch = "aarch64", target_arch = "arm")))]
+const UNIX_O_NOFOLLOW: i32 = 0o100000;
+#[cfg(all(
+    target_os = "linux",
+    not(any(target_arch = "aarch64", target_arch = "arm"))
+))]
+const UNIX_O_NOFOLLOW: i32 = 0o400000;
+#[cfg(all(
+    unix,
+    not(any(
+        target_os = "macos",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
+        target_os = "dragonfly",
+        target_os = "linux"
+    ))
+))]
+const UNIX_O_NOFOLLOW: i32 = 0;
+
+#[cfg(any(
+    target_os = "macos",
+    target_os = "freebsd",
+    target_os = "openbsd",
+    target_os = "netbsd",
+    target_os = "dragonfly"
+))]
+const UNIX_O_NONBLOCK: i32 = 0x0004;
+#[cfg(target_os = "linux")]
+const UNIX_O_NONBLOCK: i32 = 0o4000;
+#[cfg(all(
+    unix,
+    not(any(
+        target_os = "macos",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
+        target_os = "dragonfly",
+        target_os = "linux"
+    ))
+))]
+const UNIX_O_NONBLOCK: i32 = 0;
+
 /// Maximum concurrent streams allowed on one `pack` subscription (`ADR-0014`).
 pub const PACK_MAX_CONCURRENT_STREAMS: u32 = 2;
 /// Cache-hit billing weight in basis points (`0.1x`).
@@ -731,15 +782,22 @@ pub fn save_billing_snapshot_atomic(
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."));
-    if parent.exists() {
-        let pmeta = fs::symlink_metadata(parent)
-            .map_err(|e| format!("cannot stat billing snapshot parent: {e}"))?;
-        if pmeta.file_type().is_symlink() || !pmeta.file_type().is_dir() {
-            return Err("billing snapshot parent must be a regular directory".to_owned());
+    match fs::symlink_metadata(parent) {
+        Ok(pmeta) => {
+            if pmeta.file_type().is_symlink() || !pmeta.file_type().is_dir() {
+                return Err("billing snapshot parent must be a regular directory".to_owned());
+            }
         }
-    } else {
-        fs::create_dir_all(parent)
-            .map_err(|e| format!("cannot create billing snapshot parent: {e}"))?;
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            fs::create_dir_all(parent)
+                .map_err(|err| format!("cannot create billing snapshot parent: {err}"))?;
+            let pmeta = fs::symlink_metadata(parent)
+                .map_err(|err| format!("cannot stat billing snapshot parent: {err}"))?;
+            if pmeta.file_type().is_symlink() || !pmeta.file_type().is_dir() {
+                return Err("billing snapshot parent must be a regular directory".to_owned());
+            }
+        }
+        Err(e) => return Err(format!("cannot stat billing snapshot parent: {e}")),
     }
 
     let snapshot = BillingLedgerSnapshot {
@@ -766,12 +824,19 @@ pub fn save_billing_snapshot_atomic(
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
-        opts.mode(0o600);
+        opts.mode(0o600)
+            .custom_flags(UNIX_O_NOFOLLOW | UNIX_O_NONBLOCK);
     }
     let write_res: Result<(), String> = (|| {
         let mut f = opts
             .open(&tmp)
             .map_err(|e| format!("create temp billing snapshot: {e}"))?;
+        let fmeta = f
+            .metadata()
+            .map_err(|e| format!("stat temp billing snapshot: {e}"))?;
+        if !fmeta.file_type().is_file() {
+            return Err("temp billing snapshot is not a regular file".to_owned());
+        }
         f.write_all(&encoded)
             .map_err(|e| format!("write temp billing snapshot: {e}"))?;
         f.sync_all()
@@ -787,6 +852,12 @@ pub fn save_billing_snapshot_atomic(
     if let Err(err) = write_res {
         let _ = fs::remove_file(&tmp);
         return Err(err);
+    }
+    if let Ok(meta) = fs::symlink_metadata(path)
+        && (meta.file_type().is_symlink() || !meta.file_type().is_file())
+    {
+        let _ = fs::remove_file(&tmp);
+        return Err("billing snapshot target must not be a symlink or non-regular file".to_owned());
     }
     if let Err(err) = fs::rename(&tmp, path) {
         let _ = fs::remove_file(&tmp);
@@ -814,7 +885,35 @@ pub fn load_billing_snapshot(path: &Path) -> Result<Option<BillingLedgerSnapshot
             meta.len()
         ));
     }
-    let file = fs::File::open(path).map_err(|e| format!("cannot open billing snapshot: {e}"))?;
+    let mut opts = OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(UNIX_O_NOFOLLOW | UNIX_O_NONBLOCK);
+    }
+    let file = opts
+        .open(path)
+        .map_err(|e| format!("cannot open billing snapshot: {e}"))?;
+    let opened_meta = file
+        .metadata()
+        .map_err(|e| format!("cannot stat opened billing snapshot: {e}"))?;
+    if !opened_meta.file_type().is_file() {
+        return Err("billing snapshot must be a regular non-symlink file".to_owned());
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if (opened_meta.dev(), opened_meta.ino()) != (meta.dev(), meta.ino()) {
+            return Err("billing snapshot changed between stat and open".to_owned());
+        }
+    }
+    if opened_meta.len() > MAX_BILLING_SNAPSHOT_BYTES as u64 {
+        return Err(format!(
+            "billing snapshot size {} exceeds limit {MAX_BILLING_SNAPSHOT_BYTES}",
+            opened_meta.len()
+        ));
+    }
     let mut buf = Vec::new();
     file.take((MAX_BILLING_SNAPSHOT_BYTES as u64).saturating_add(1))
         .read_to_end(&mut buf)
@@ -943,5 +1042,63 @@ impl BurstTpmLimiter {
         }
         queue.push_back((now_secs, requested_tokens));
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn billing_snapshot_round_trips_and_rejects_symlinks() {
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
+        let dir = std::env::temp_dir().join(format!(
+            "srx-gateway-billing-{}-{stamp}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        if let Err(e) = fs::create_dir_all(&dir) {
+            panic!("mkdir failed: {e}");
+        }
+        let metered = MeteredLedger::new();
+        let pack = PackLedger::new(PackCaps::default());
+        let snap_path = dir.join("billing.json");
+        if let Err(e) = save_billing_snapshot_atomic(&snap_path, &metered, &pack, 1_000) {
+            panic!("save failed: {e}");
+        }
+        let loaded = match load_billing_snapshot(&snap_path) {
+            Ok(Some(s)) => s,
+            Ok(None) => panic!("expected snapshot"),
+            Err(e) => panic!("load failed: {e}"),
+        };
+        assert_eq!(loaded.schema_version, BILLING_SNAPSHOT_SCHEMA_VERSION);
+
+        #[cfg(unix)]
+        {
+            let link_file = dir.join("link.json");
+            if let Err(e) = std::os::unix::fs::symlink(&snap_path, &link_file) {
+                panic!("symlink file failed: {e}");
+            }
+            assert!(load_billing_snapshot(&link_file).is_err());
+            assert!(save_billing_snapshot_atomic(&link_file, &metered, &pack, 1_000).is_err());
+
+            let dangling_parent = dir.join("dangling-parent");
+            if let Err(e) = std::os::unix::fs::symlink(dir.join("nowhere"), &dangling_parent) {
+                panic!("symlink parent failed: {e}");
+            }
+            assert!(
+                save_billing_snapshot_atomic(
+                    &dangling_parent.join("b.json"),
+                    &metered,
+                    &pack,
+                    1_000,
+                )
+                .is_err()
+            );
+        }
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }
