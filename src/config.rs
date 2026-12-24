@@ -4,6 +4,7 @@ use crate::billing::{
     BurstRpmLimiter, GatewayMode, MeteredLedger, ModelPrice, ModelPriceTable, PackCaps, PackLedger,
     load_billing_snapshot,
 };
+use crate::billing_writer::BillingStateFile;
 use crate::canary::{CanaryScheduleConfig, HostHealthRegistry};
 use crate::metrics::GatewayMetrics;
 use crate::privacy::{RiskTier, TenantRegistry, UpstreamKeyShards};
@@ -422,7 +423,7 @@ where
                     detail: e.to_string(),
                 })?;
         }
-        Some(state_path)
+        Some(BillingStateFile::new(state_path))
     } else {
         None
     };
@@ -629,7 +630,7 @@ where
 /// Validates `path` and atomically reloads tenant auth records, model allowlists, and model prices.
 /// Existing metered balances are preserved; newly added metered tenants receive `initial_credit_micros`.
 pub fn reload_live_policy_with_env<F>(
-    cfg: &GatewayConfig,
+    cfg: &Arc<GatewayConfig>,
     path: &Path,
     env_lookup: F,
 ) -> Result<(), GatewayConfigError>
@@ -677,7 +678,7 @@ where
 }
 
 /// Reloads tenant auth records, model allowlists, and model prices using process environment variables.
-pub fn reload_live_policy(cfg: &GatewayConfig, path: &Path) -> Result<(), GatewayConfigError> {
+pub fn reload_live_policy(cfg: &Arc<GatewayConfig>, path: &Path) -> Result<(), GatewayConfigError> {
     reload_live_policy_with_env(cfg, path, |k| std::env::var(k).ok())
 }
 

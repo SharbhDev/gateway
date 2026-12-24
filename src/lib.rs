@@ -5,6 +5,7 @@
 
 pub mod attestation;
 pub mod billing;
+pub mod billing_writer;
 pub mod canary;
 pub mod config;
 pub mod metrics;

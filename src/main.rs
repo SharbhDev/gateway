@@ -122,7 +122,7 @@ async fn main() -> ExitCode {
             );
             let serve_res =
                 serve_tcp_with_shutdown(listen, Arc::clone(&cfg_arc), shutdown_signal()).await;
-            cfg_arc.persist_billing_snapshot();
+            cfg_arc.flush_billing_snapshot().await;
             #[cfg(unix)]
             reload_handle.abort();
             if let Some(handle) = canary_handle {
