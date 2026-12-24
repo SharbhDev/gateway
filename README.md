@@ -119,6 +119,7 @@ Each fallback target may define `"model_map"` to rewrite model names during fail
 Failover responses sign the served model name in `x-srx-route-attestation`.
 Failover responses set `x-srx-sticky-hit: false`, sign the active provider in `x-srx-route-attestation`, mark `/readyz` as `"degraded":true`, and increment `srx_gateway_upstream_failovers_total`.
 Pre-response transport failures and retryable HTTP `502`, `503`, `504`, or `529` responses retry the next healthy fallback in the same request.
+An inference request that gets no response head within 30 seconds returns `504 Gateway Timeout`, is not sent again, and does not count as a host failure.
 Three consecutive failures passively quarantine a host for 60 seconds and increment `srx_gateway_passive_quarantines_total`.
 Passive cooldown enters half-open state automatically after 60 seconds, while canary quarantines require a healthy canary probe.
 Both `spawn_canary_scheduler` and `srx-gateway canary-once` probe the primary and every fallback target.
