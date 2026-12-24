@@ -29,6 +29,7 @@ pub struct TenantRecord {
     pub risk_tier: RiskTier,
     pub zdr_contract_id: String,
     pub max_rpm: Option<u32>,
+    pub max_tpm: Option<u64>,
     pub allowed_models: Vec<String>,
 }
 
@@ -81,6 +82,7 @@ impl TenantRegistry {
                 risk_tier,
                 zdr_contract_id: zdr_contract_id.to_owned(),
                 max_rpm: None,
+                max_tpm: None,
                 allowed_models: Vec::new(),
             });
         }
@@ -92,6 +94,17 @@ impl TenantRegistry {
             for record in list.iter_mut() {
                 if record.tenant_id == tenant_id {
                     record.max_rpm = max_rpm;
+                }
+            }
+        }
+    }
+
+    /// Sets an optional per-tenant burst TPM cap for registered records matching `tenant_id`.
+    pub fn set_tenant_max_tpm(&mut self, tenant_id: &str, max_tpm: Option<u64>) {
+        if let Ok(mut list) = self.tenants.write() {
+            for record in list.iter_mut() {
+                if record.tenant_id == tenant_id {
+                    record.max_tpm = max_tpm;
                 }
             }
         }

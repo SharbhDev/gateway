@@ -1,14 +1,14 @@
 //! Fail-closed self-host JSON configuration loader and secret-env resolver for `srx-gateway`.
 
 use crate::billing::{
-    BurstRpmLimiter, GatewayMode, MeteredLedger, ModelPrice, ModelPriceTable, PackCaps, PackLedger,
-    load_billing_snapshot,
+    BurstRpmLimiter, BurstTpmLimiter, GatewayMode, MeteredLedger, ModelPrice, ModelPriceTable,
+    PackCaps, PackLedger, load_billing_snapshot,
 };
 use crate::billing_writer::BillingStateFile;
 use crate::canary::{CanaryScheduleConfig, HostHealthRegistry};
 use crate::metrics::GatewayMetrics;
 use crate::privacy::{RiskTier, TenantRegistry, UpstreamKeyShards};
-use crate::server::{GatewayConfig, UpstreamTarget};
+use crate::server::{GatewayConfig, UpstreamTarget, is_safe_upstream_url};
 use ed25519_dalek::SigningKey;
 use rustls::pki_types::pem::PemObject;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer};
@@ -123,6 +123,8 @@ pub struct TenantFileEntry {
     pub initial_credit_micros: u64,
     #[serde(default)]
     pub max_rpm: Option<u32>,
+    #[serde(default)]
+    pub max_tpm: Option<u64>,
     #[serde(default)]
     pub allowed_models: Vec<String>,
 }
@@ -334,6 +336,14 @@ where
             detail: "signing_key_id must not be empty".to_owned(),
         });
     }
+    if !is_safe_upstream_url(file_cfg.upstream_base_url.trim()) {
+        return Err(GatewayConfigError::InvalidConfig {
+            detail: format!(
+                "upstream_base_url for '{}' must use https:// or loopback http://",
+                file_cfg.upstream_provider
+            ),
+        });
+    }
     let listen: SocketAddr =
         file_cfg
             .listen
@@ -492,6 +502,12 @@ where
             });
         }
         tenants.set_tenant_max_rpm(&entry.tenant_id, entry.max_rpm);
+        if entry.max_tpm == Some(0) {
+            return Err(GatewayConfigError::InvalidConfig {
+                detail: format!("tenant '{}' max_tpm must be >= 1", entry.tenant_id),
+            });
+        }
+        tenants.set_tenant_max_tpm(&entry.tenant_id, entry.max_tpm);
         let mut allowed_models = Vec::with_capacity(entry.allowed_models.len());
         for raw_model in &entry.allowed_models {
             let trimmed = raw_model.trim();
@@ -557,11 +573,7 @@ where
                 detail: format!("duplicate upstream provider '{prov}' in fallback_upstreams"),
             });
         }
-        let is_https = url.starts_with("https://");
-        let is_loopback_http = url.starts_with("http://127.0.0.1")
-            || url.starts_with("http://localhost")
-            || url.starts_with("http://[::1]");
-        if !is_https && !is_loopback_http {
+        if !is_safe_upstream_url(url) {
             return Err(GatewayConfigError::InvalidConfig {
                 detail: format!(
                     "fallback upstream '{prov}' base_url must use https:// or loopback http://"
@@ -636,6 +648,7 @@ where
         billing_state_path,
         tls_server_config,
         rpm_limiter: BurstRpmLimiter::new(),
+        tpm_limiter: BurstTpmLimiter::new(),
         model_prices,
         in_price_per_mtok_micros: file_cfg.in_price_per_mtok_micros,
         out_price_per_mtok_micros: file_cfg.out_price_per_mtok_micros,

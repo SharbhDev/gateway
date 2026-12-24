@@ -4,6 +4,9 @@ use crate::billing::{MeteredLedger, PackLedger};
 use std::fmt::Write as _;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+/// Histogram upper bounds in milliseconds for upstream response-head latency.
+pub const LATENCY_BUCKET_BOUNDS_MS: [u64; 7] = [10, 50, 100, 250, 500, 1_000, 5_000];
+
 /// Process-local atomic counters rendered at `GET /metrics` with zero tenant PII.
 #[derive(Debug, Default)]
 pub struct GatewayMetrics {
@@ -13,6 +16,7 @@ pub struct GatewayMetrics {
     pub requests_sse_total: AtomicU64,
     pub requests_unauthorized_total: AtomicU64,
     pub requests_rate_limited_total: AtomicU64,
+    pub requests_tpm_limited_total: AtomicU64,
     pub requests_model_denied_total: AtomicU64,
     pub requests_upstream_errors_total: AtomicU64,
     pub upstream_failovers_total: AtomicU64,
@@ -20,6 +24,7 @@ pub struct GatewayMetrics {
     pub config_reloads_total: AtomicU64,
     pub config_reloads_failed_total: AtomicU64,
     pub active_connections: AtomicU64,
+    pub upstream_latency_buckets: [AtomicU64; 7],
     pub upstream_latency_ms_sum: AtomicU64,
     pub upstream_latency_ms_count: AtomicU64,
     pub upstream_pool_hits_total: AtomicU64,
@@ -53,6 +58,17 @@ impl GatewayMetrics {
     /// Adds `delta` to a counter using relaxed ordering.
     pub fn add(&self, counter: &AtomicU64, delta: u64) {
         counter.fetch_add(delta, Ordering::Relaxed);
+    }
+
+    /// Records one upstream response-head latency observation in milliseconds.
+    pub fn observe_upstream_latency_ms(&self, elapsed_ms: u64) {
+        self.add(&self.upstream_latency_ms_sum, elapsed_ms);
+        self.inc(&self.upstream_latency_ms_count);
+        for (idx, &bound) in LATENCY_BUCKET_BOUNDS_MS.iter().enumerate() {
+            if elapsed_ms <= bound {
+                self.inc(&self.upstream_latency_buckets[idx]);
+            }
+        }
     }
 
     /// Renders all counters and live ledger gauges in Prometheus `0.0.4` text format.
@@ -121,6 +137,12 @@ impl GatewayMetrics {
         );
         write_counter(
             &mut out,
+            "srx_gateway_requests_tpm_limited_total",
+            "Total requests denied by per-tenant sliding TPM limits.",
+            self.requests_tpm_limited_total.load(Ordering::Relaxed),
+        );
+        write_counter(
+            &mut out,
             "srx_gateway_requests_model_denied_total",
             "Total requests rejected with HTTP 403 by tenant model allowlist.",
             self.requests_model_denied_total.load(Ordering::Relaxed),
@@ -154,18 +176,6 @@ impl GatewayMetrics {
             "srx_gateway_config_reloads_failed_total",
             "Total rejected live policy reload attempts.",
             self.config_reloads_failed_total.load(Ordering::Relaxed),
-        );
-        write_counter(
-            &mut out,
-            "srx_gateway_upstream_latency_ms_sum",
-            "Cumulative upstream response-head latency in milliseconds.",
-            self.upstream_latency_ms_sum.load(Ordering::Relaxed),
-        );
-        write_counter(
-            &mut out,
-            "srx_gateway_upstream_latency_ms_count",
-            "Total upstream response-head attempts timed.",
-            self.upstream_latency_ms_count.load(Ordering::Relaxed),
         );
         write_counter(
             &mut out,
@@ -251,6 +261,29 @@ impl GatewayMetrics {
         );
         let _ = writeln!(out, "# TYPE srx_gateway_pack_active_streams gauge");
         let _ = writeln!(out, "srx_gateway_pack_active_streams {pack_active_streams}");
+        let _ = writeln!(
+            out,
+            "# HELP srx_gateway_upstream_latency_ms Upstream response-head latency in milliseconds."
+        );
+        let _ = writeln!(out, "# TYPE srx_gateway_upstream_latency_ms histogram");
+        for (idx, &bound) in LATENCY_BUCKET_BOUNDS_MS.iter().enumerate() {
+            let _ = writeln!(
+                out,
+                "srx_gateway_upstream_latency_ms_bucket{{le=\"{bound}\"}} {}",
+                self.upstream_latency_buckets[idx].load(Ordering::Relaxed)
+            );
+        }
+        let latency_count = self.upstream_latency_ms_count.load(Ordering::Relaxed);
+        let _ = writeln!(
+            out,
+            "srx_gateway_upstream_latency_ms_bucket{{le=\"+Inf\"}} {latency_count}"
+        );
+        let _ = writeln!(
+            out,
+            "srx_gateway_upstream_latency_ms_sum {}",
+            self.upstream_latency_ms_sum.load(Ordering::Relaxed)
+        );
+        let _ = writeln!(out, "srx_gateway_upstream_latency_ms_count {latency_count}");
         let _ = writeln!(
             out,
             "# HELP srx_gateway_active_connections Number of active client HTTP connections."

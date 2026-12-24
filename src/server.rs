@@ -4,8 +4,8 @@ use crate::attestation::{
     RouteAttestationPayload, encode_route_attestation_header, sign_route_attestation,
 };
 use crate::billing::{
-    BillingError, BurstRpmLimiter, GatewayMode, MeteredLedger, ModelPriceTable, PackLedger,
-    PackWorkClass, QuotaBackpressureState, QuotaWindowKind, StreamSlotGuard,
+    BillingError, BurstRpmLimiter, BurstTpmLimiter, GatewayMode, MeteredLedger, ModelPriceTable,
+    PackLedger, PackWorkClass, QuotaBackpressureState, QuotaWindowKind, StreamSlotGuard,
     estimate_worst_case_micros, save_billing_snapshot_atomic, weighted_pack_micros,
 };
 use crate::billing_writer::BillingStateFile;
@@ -118,8 +118,7 @@ fn shared_rustls_client_config() -> Result<Arc<rustls::ClientConfig>, String> {
 
 fn record_upstream_latency(metrics: &GatewayMetrics, started: Instant) {
     let elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
-    metrics.add(&metrics.upstream_latency_ms_sum, elapsed_ms);
-    metrics.inc(&metrics.upstream_latency_ms_count);
+    metrics.observe_upstream_latency_ms(elapsed_ms);
 }
 
 /// Secondary upstream target used for automatic canary-aware failover.
@@ -159,6 +158,7 @@ pub struct GatewayConfig {
     pub billing_state_path: Option<BillingStateFile>,
     pub tls_server_config: Option<Arc<rustls::ServerConfig>>,
     pub rpm_limiter: BurstRpmLimiter,
+    pub tpm_limiter: BurstTpmLimiter,
     pub model_prices: ModelPriceTable,
     pub in_price_per_mtok_micros: u64,
     pub out_price_per_mtok_micros: u64,
@@ -450,16 +450,15 @@ impl Drop for BlindSseStreamBody {
 }
 
 fn json_error(status: StatusCode, msg: &str) -> Response<RespBody> {
-    let payload = format!(
-        r#"{{"error":{{"message":"{}"}}}}"#,
-        msg.replace('"', "\\\"")
-    );
+    let payload = serde_json::json!({"error": {"message": msg}}).to_string();
     let body = Full::new(Bytes::from(payload))
         .map_err(|never| match never {})
         .boxed();
     Response::builder()
         .status(status)
         .header(CONTENT_TYPE, "application/json")
+        .header(CACHE_CONTROL, "no-store")
+        .header("x-content-type-options", "nosniff")
         .body(body)
         .unwrap_or_else(|_| Response::new(Full::new(Bytes::new()).map_err(|n| match n {}).boxed()))
 }
@@ -471,16 +470,15 @@ fn json_rate_limited(
     now_secs: i64,
 ) -> Response<RespBody> {
     let retry_after = reset_at_secs.saturating_sub(now_secs).max(1);
-    let payload = format!(
-        r#"{{"error":{{"message":"{}"}}}}"#,
-        msg.replace('"', "\\\"")
-    );
+    let payload = serde_json::json!({"error": {"message": msg}}).to_string();
     let body = Full::new(Bytes::from(payload))
         .map_err(|never| match never {})
         .boxed();
     Response::builder()
         .status(StatusCode::TOO_MANY_REQUESTS)
         .header(CONTENT_TYPE, "application/json")
+        .header(CACHE_CONTROL, "no-store")
+        .header("x-content-type-options", "nosniff")
         .header(RETRY_AFTER, retry_after.to_string())
         .header("x-srx-limit-kind", limit_kind.as_header_str())
         .header(
@@ -493,7 +491,10 @@ fn json_rate_limited(
 }
 
 fn method_not_allowed(allow: &'static str) -> Response<RespBody> {
-    let payload = format!(r#"{{"error":{{"message":"method not allowed; expected {allow}"}}}}"#);
+    let payload = serde_json::json!({
+        "error": {"message": format!("method not allowed; expected {allow}")}
+    })
+    .to_string();
     let body = Full::new(Bytes::from(payload))
         .map_err(|never| match never {})
         .boxed();
@@ -501,6 +502,8 @@ fn method_not_allowed(allow: &'static str) -> Response<RespBody> {
         .status(StatusCode::METHOD_NOT_ALLOWED)
         .header(ALLOW, allow)
         .header(CONTENT_TYPE, "application/json")
+        .header(CACHE_CONTROL, "no-store")
+        .header("x-content-type-options", "nosniff")
         .body(body)
         .unwrap_or_else(|_| Response::new(Full::new(Bytes::new()).map_err(|n| match n {}).boxed()))
 }
@@ -572,13 +575,49 @@ fn parse_upstream_url(raw: &str) -> Result<(bool, String, u16, String), String> 
         Some(idx) => rest.split_at(idx),
         None => (rest, ""),
     };
-    let (host, port) = if let Some((h, p)) = authority.rsplit_once(':') {
+    let (host, port) = if authority.starts_with('[') {
+        let end = authority
+            .find(']')
+            .ok_or_else(|| "invalid IPv6 upstream host".to_owned())?;
+        let h = &authority[1..end];
+        if h.is_empty() {
+            return Err("upstream host must not be empty".to_owned());
+        }
+        let rest = &authority[end + 1..];
+        let p = if rest.is_empty() {
+            if is_tls { 443 } else { 80 }
+        } else if let Some(port_str) = rest.strip_prefix(':') {
+            port_str
+                .parse()
+                .map_err(|_| "invalid upstream port".to_owned())?
+        } else {
+            return Err("invalid upstream authority".to_owned());
+        };
+        (h.to_owned(), p)
+    } else if let Some((h, p)) = authority.rsplit_once(':') {
         let parsed: u16 = p.parse().map_err(|_| "invalid upstream port".to_owned())?;
         (h.to_owned(), parsed)
     } else {
         (authority.to_owned(), if is_tls { 443 } else { 80 })
     };
+    if host.is_empty() {
+        return Err("upstream host must not be empty".to_owned());
+    }
     Ok((is_tls, host, port, prefix.to_owned()))
+}
+
+/// Returns `true` when `raw` uses `https://` or loopback `http://` (`127.0.0.1`, `localhost`, `[::1]`).
+pub fn is_safe_upstream_url(raw: &str) -> bool {
+    let Ok((is_tls, host, _port, _prefix)) = parse_upstream_url(raw) else {
+        return false;
+    };
+    if host.is_empty() {
+        return false;
+    }
+    if is_tls {
+        return true;
+    }
+    host == "127.0.0.1" || host.eq_ignore_ascii_case("localhost") || host == "::1"
 }
 
 fn inject_prompt_cache_key(body: &[u8], cache_key: &str) -> (Bytes, String, u64, u64) {
@@ -694,6 +733,8 @@ async fn handle_request(
         return Ok(Response::builder()
             .status(StatusCode::OK)
             .header(CONTENT_TYPE, "application/json")
+            .header(CACHE_CONTROL, "no-store")
+            .header("x-content-type-options", "nosniff")
             .body(body)
             .unwrap_or_else(|_| {
                 Response::new(Full::new(Bytes::new()).map_err(|n| match n {}).boxed())
@@ -739,6 +780,8 @@ async fn handle_request(
         return Ok(Response::builder()
             .status(status)
             .header(CONTENT_TYPE, "application/json")
+            .header(CACHE_CONTROL, "no-store")
+            .header("x-content-type-options", "nosniff")
             .body(body)
             .unwrap_or_else(|_| {
                 Response::new(Full::new(Bytes::new()).map_err(|n| match n {}).boxed())
@@ -769,6 +812,7 @@ async fn handle_request(
             .status(StatusCode::OK)
             .header(CONTENT_TYPE, "text/plain; version=0.0.4; charset=utf-8")
             .header(CACHE_CONTROL, "no-store")
+            .header("x-content-type-options", "nosniff")
             .body(body)
             .unwrap_or_else(|_| {
                 Response::new(Full::new(Bytes::new()).map_err(|n| match n {}).boxed())
@@ -1039,6 +1083,22 @@ async fn handle_request(
             reset_at,
             now,
         ));
+    }
+    if let Some(max_tpm) = tenant.max_tpm {
+        let est_tokens = prefill_est.saturating_add(max_out);
+        if let Err(reset_at) =
+            cfg.tpm_limiter
+                .check_and_record(&tenant.tenant_id, max_tpm, est_tokens, now)
+        {
+            cfg.metrics.inc(&cfg.metrics.requests_rate_limited_total);
+            cfg.metrics.inc(&cfg.metrics.requests_tpm_limited_total);
+            return Ok(json_rate_limited(
+                "tenant burst TPM limit exceeded",
+                QuotaWindowKind::Burst,
+                reset_at,
+                now,
+            ));
+        }
     }
 
     let mut _pack_guard = None;
@@ -1592,7 +1652,13 @@ async fn send_upstream_head(
     let (is_tls, up_host, up_port, up_prefix) =
         parse_upstream_url(upstream_base_url).map_err(UpstreamPostError::BeforeResponse)?;
     let up_path = format!("{up_prefix}{path}");
-    let authority = if (is_tls && up_port == 443) || (!is_tls && up_port == 80) {
+    let authority = if up_host.contains(':') {
+        if (is_tls && up_port == 443) || (!is_tls && up_port == 80) {
+            format!("[{up_host}]")
+        } else {
+            format!("[{up_host}]:{up_port}")
+        }
+    } else if (is_tls && up_port == 443) || (!is_tls && up_port == 80) {
         up_host.clone()
     } else {
         format!("{up_host}:{up_port}")

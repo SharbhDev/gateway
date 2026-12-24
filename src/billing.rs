@@ -883,3 +883,65 @@ impl BurstRpmLimiter {
         Ok(())
     }
 }
+
+type TpmWindows = BTreeMap<String, VecDeque<(i64, u64)>>;
+
+/// Sliding 60-second per-tenant burst TPM (tokens-per-minute) limiter.
+#[derive(Debug, Clone, Default)]
+pub struct BurstTpmLimiter {
+    inner: Arc<Mutex<TpmWindows>>,
+}
+
+impl BurstTpmLimiter {
+    /// Creates an empty burst TPM limiter.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Reserves `requested_tokens` for `tenant_id` if total usage inside the rolling 60s window
+    /// stays at or below `max_tpm`. Returns `Err(reset_at_secs)` when denied or lock-poisoned.
+    pub fn check_and_record(
+        &self,
+        tenant_id: &str,
+        max_tpm: u64,
+        requested_tokens: u64,
+        now_secs: i64,
+    ) -> Result<(), i64> {
+        if max_tpm == 0 || requested_tokens > max_tpm {
+            return Err(now_secs.saturating_add(WINDOW_BURST_SECS));
+        }
+        let Ok(mut map) = self.inner.lock() else {
+            return Err(now_secs.saturating_add(WINDOW_BURST_SECS));
+        };
+        let queue = map.entry(tenant_id.to_owned()).or_default();
+        let cutoff = now_secs.saturating_sub(WINDOW_BURST_SECS);
+        while let Some(&(oldest_ts, _)) = queue.front() {
+            if oldest_ts <= cutoff {
+                queue.pop_front();
+            } else {
+                break;
+            }
+        }
+        let mut used = 0u64;
+        for &(_, toks) in queue.iter() {
+            used = used.saturating_add(toks);
+        }
+        if used.saturating_add(requested_tokens) > max_tpm {
+            let mut freed = 0u64;
+            let needed = used
+                .saturating_add(requested_tokens)
+                .saturating_sub(max_tpm);
+            let mut reset_ts = now_secs;
+            for &(ts, toks) in queue.iter() {
+                freed = freed.saturating_add(toks);
+                reset_ts = ts;
+                if freed >= needed {
+                    break;
+                }
+            }
+            return Err(reset_ts.saturating_add(WINDOW_BURST_SECS));
+        }
+        queue.push_back((now_secs, requested_tokens));
+        Ok(())
+    }
+}

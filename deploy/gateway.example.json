@@ -51,6 +51,7 @@
       "zdr_contract_id": "dpa-2026-01",
       "initial_credit_micros": 5000000,
       "max_rpm": 120,
+      "max_tpm": 200000,
       "allowed_models": ["deepseek-ai/DeepSeek-V3", "text-embedding-3-small"]
     }
   ],

@@ -216,6 +216,7 @@ async fn live_gateway_injects_sharded_key_cache_key_and_emits_signed_headers() {
         billing_state_path: None,
         tls_server_config: None,
         rpm_limiter: gateway::billing::BurstRpmLimiter::new(),
+        tpm_limiter: gateway::billing::BurstTpmLimiter::new(),
         fallback_upstreams: Vec::new(),
         model_prices: gateway::billing::ModelPriceTable::new(),
         in_price_per_mtok_micros: 300_000,
@@ -354,6 +355,7 @@ async fn self_host_config_loader_enforces_secrets_permissions_and_serves_live() 
                 zdr_contract_id: "dpa-1".to_owned(),
                 initial_credit_micros: 500_000,
                 max_rpm: None,
+                max_tpm: None,
                 allowed_models: Vec::new(),
             },
             TenantFileEntry {
@@ -365,6 +367,7 @@ async fn self_host_config_loader_enforces_secrets_permissions_and_serves_live() 
                 zdr_contract_id: "dpa-2".to_owned(),
                 initial_credit_micros: 0,
                 max_rpm: None,
+                max_tpm: None,
                 allowed_models: Vec::new(),
             },
         ],
@@ -568,6 +571,7 @@ fn cli_check_and_pubkey_subcommands_work_with_env() {
             zdr_contract_id: "dpa-cli".to_owned(),
             initial_credit_micros: 0,
             max_rpm: None,
+            max_tpm: None,
             allowed_models: Vec::new(),
         }],
         upstream_shards,
@@ -681,6 +685,7 @@ async fn live_canary_probe_quarantines_and_recovers_gateway_route() {
         billing_state_path: None,
         tls_server_config: None,
         rpm_limiter: gateway::billing::BurstRpmLimiter::new(),
+        tpm_limiter: gateway::billing::BurstTpmLimiter::new(),
         fallback_upstreams: Vec::new(),
         model_prices: gateway::billing::ModelPriceTable::new(),
         in_price_per_mtok_micros: 100_000,
@@ -848,6 +853,7 @@ fn cli_keygen_writes_0600_seed_refuses_overwrite_and_loads_in_check() {
             zdr_contract_id: "dpa-kg".to_owned(),
             initial_credit_micros: 0,
             max_rpm: None,
+            max_tpm: None,
             allowed_models: Vec::new(),
         }],
         upstream_shards,
@@ -968,6 +974,7 @@ async fn server_readyz_models_methods_usage_cache_billing_and_graceful_shutdown(
         billing_state_path: None,
         tls_server_config: None,
         rpm_limiter: gateway::billing::BurstRpmLimiter::new(),
+        tpm_limiter: gateway::billing::BurstTpmLimiter::new(),
         fallback_upstreams: Vec::new(),
         model_prices: gateway::billing::ModelPriceTable::new(),
         in_price_per_mtok_micros: 1_000_000,
@@ -1223,6 +1230,7 @@ async fn blind_sse_streams_incrementally_holds_pack_slot_and_bills_on_disconnect
         billing_state_path: None,
         tls_server_config: None,
         rpm_limiter: gateway::billing::BurstRpmLimiter::new(),
+        tpm_limiter: gateway::billing::BurstTpmLimiter::new(),
         fallback_upstreams: Vec::new(),
         model_prices: gateway::billing::ModelPriceTable::new(),
         in_price_per_mtok_micros: 1_000_000,
@@ -1427,6 +1435,7 @@ async fn blind_sse_settles_exact_usage_and_cached_tokens_for_chat_and_responses(
         billing_state_path: None,
         tls_server_config: None,
         rpm_limiter: gateway::billing::BurstRpmLimiter::new(),
+        tpm_limiter: gateway::billing::BurstTpmLimiter::new(),
         fallback_upstreams: Vec::new(),
         model_prices: gateway::billing::ModelPriceTable::new(),
         in_price_per_mtok_micros: 1_000_000,
@@ -1562,6 +1571,7 @@ async fn prometheus_metrics_endpoint_reports_counters_gauges_and_enforces_get() 
         billing_state_path: None,
         tls_server_config: None,
         rpm_limiter: gateway::billing::BurstRpmLimiter::new(),
+        tpm_limiter: gateway::billing::BurstTpmLimiter::new(),
         fallback_upstreams: Vec::new(),
         model_prices: gateway::billing::ModelPriceTable::new(),
         in_price_per_mtok_micros: 1_000_000,
@@ -1714,6 +1724,7 @@ async fn billing_ledger_snapshot_persists_across_config_reload_without_double_cr
                 zdr_contract_id: "dpa-pm".to_owned(),
                 initial_credit_micros: 500_000,
                 max_rpm: None,
+                max_tpm: None,
                 allowed_models: Vec::new(),
             },
             TenantFileEntry {
@@ -1725,6 +1736,7 @@ async fn billing_ledger_snapshot_persists_across_config_reload_without_double_cr
                 zdr_contract_id: "dpa-pp".to_owned(),
                 initial_credit_micros: 0,
                 max_rpm: None,
+                max_tpm: None,
                 allowed_models: Vec::new(),
             },
         ],
@@ -1909,6 +1921,7 @@ async fn concurrent_requests_leave_final_billing_snapshot_equal_to_ledger_and_re
             zdr_contract_id: "dpa-cm".to_owned(),
             initial_credit_micros: 10_000_000,
             max_rpm: None,
+            max_tpm: None,
             allowed_models: Vec::new(),
         }],
         upstream_shards,
@@ -2047,6 +2060,7 @@ async fn tls_termination_serves_https_endpoints_and_enforces_0600_key_guards() {
             zdr_contract_id: "dpa-tls".to_owned(),
             initial_credit_micros: 0,
             max_rpm: None,
+            max_tpm: None,
             allowed_models: Vec::new(),
         }],
         upstream_shards,
@@ -2326,6 +2340,7 @@ async fn gateway_fails_over_to_healthy_secondary_when_primary_is_quarantined_and
         billing_state_path: None,
         tls_server_config: None,
         rpm_limiter: gateway::billing::BurstRpmLimiter::new(),
+        tpm_limiter: gateway::billing::BurstTpmLimiter::new(),
         model_prices: gateway::billing::ModelPriceTable::new(),
         in_price_per_mtok_micros: 300_000,
         out_price_per_mtok_micros: 1_200_000,
@@ -2538,6 +2553,7 @@ async fn multi_upstream_canary_probes_all_targets_and_recovers_primary() {
         billing_state_path: None,
         tls_server_config: None,
         rpm_limiter: BurstRpmLimiter::new(),
+        tpm_limiter: gateway::billing::BurstTpmLimiter::new(),
         model_prices: gateway::billing::ModelPriceTable::new(),
         in_price_per_mtok_micros: 300_000,
         out_price_per_mtok_micros: 1_200_000,
@@ -2639,6 +2655,7 @@ async fn tenant_burst_rpm_limiter_enforces_429_with_retry_after_without_charging
         billing_state_path: None,
         tls_server_config: None,
         rpm_limiter: BurstRpmLimiter::new(),
+        tpm_limiter: gateway::billing::BurstTpmLimiter::new(),
         model_prices: gateway::billing::ModelPriceTable::new(),
         in_price_per_mtok_micros: 300_000,
         out_price_per_mtok_micros: 1_200_000,
@@ -2776,6 +2793,7 @@ async fn active_failover_retries_on_dead_primary_and_trips_passive_circuit_break
         billing_state_path: None,
         tls_server_config: None,
         rpm_limiter: BurstRpmLimiter::new(),
+        tpm_limiter: gateway::billing::BurstTpmLimiter::new(),
         model_prices: gateway::billing::ModelPriceTable::new(),
         in_price_per_mtok_micros: 300_000,
         out_price_per_mtok_micros: 1_200_000,
@@ -2957,6 +2975,7 @@ async fn embeddings_endpoint_proxies_without_cache_key_bills_and_signs_attestati
         billing_state_path: None,
         tls_server_config: None,
         rpm_limiter: BurstRpmLimiter::new(),
+        tpm_limiter: gateway::billing::BurstTpmLimiter::new(),
         model_prices: gateway::billing::ModelPriceTable::new(),
         in_price_per_mtok_micros: 1_000_000,
         out_price_per_mtok_micros: 2_000_000,
@@ -3195,6 +3214,7 @@ async fn http_503_active_failover_uses_fallback_key_shard_and_trips_passive_brea
             zdr_contract_id: "dpa-503".to_owned(),
             initial_credit_micros: 1_000_000,
             max_rpm: None,
+            max_tpm: None,
             allowed_models: Vec::new(),
         }],
         upstream_shards: primary_shards,
@@ -3388,6 +3408,7 @@ async fn per_model_pricing_and_tenant_model_allowlist_enforce_403_and_exact_bill
         billing_state_path: None,
         tls_server_config: None,
         rpm_limiter: BurstRpmLimiter::new(),
+        tpm_limiter: gateway::billing::BurstTpmLimiter::new(),
         model_prices,
         in_price_per_mtok_micros: 9_000_000,
         out_price_per_mtok_micros: 9_000_000,
@@ -3539,6 +3560,7 @@ async fn live_policy_reload_rotates_tenant_keys_updates_prices_and_rejects_inval
             zdr_contract_id: "dpa-rl".to_owned(),
             initial_credit_micros: 50_000,
             max_rpm: None,
+            max_tpm: None,
             allowed_models: Vec::new(),
         }];
         if let Some(t) = extra {
@@ -3637,6 +3659,7 @@ async fn live_policy_reload_rotates_tenant_keys_updates_prices_and_rejects_inval
         zdr_contract_id: "dpa-new".to_owned(),
         initial_credit_micros: 25_000,
         max_rpm: None,
+        max_tpm: None,
         allowed_models: Vec::new(),
     };
     let v2 = make_cfg("srx_gw_reload_v2", 2_000_000, 4_000_000, Some(extra));
@@ -3708,6 +3731,7 @@ async fn metrics_reports_quarantine_gauges_for_primary_and_all_fallbacks() {
         billing_state_path: None,
         tls_server_config: None,
         rpm_limiter: BurstRpmLimiter::new(),
+        tpm_limiter: gateway::billing::BurstTpmLimiter::new(),
         model_prices: ModelPriceTable::new(),
         in_price_per_mtok_micros: 300_000,
         out_price_per_mtok_micros: 1_200_000,
@@ -3813,6 +3837,7 @@ async fn graceful_shutdown_drains_inflight_request_and_records_upstream_latency_
         billing_state_path: None,
         tls_server_config: None,
         rpm_limiter: BurstRpmLimiter::new(),
+        tpm_limiter: gateway::billing::BurstTpmLimiter::new(),
         model_prices: ModelPriceTable::new(),
         in_price_per_mtok_micros: 300_000,
         out_price_per_mtok_micros: 1_200_000,
@@ -3966,6 +3991,7 @@ async fn upstream_keepalive_pool_reuses_connection_and_recovers_from_stale_eof()
         billing_state_path: None,
         tls_server_config: None,
         rpm_limiter: BurstRpmLimiter::new(),
+        tpm_limiter: gateway::billing::BurstTpmLimiter::new(),
         model_prices: ModelPriceTable::new(),
         in_price_per_mtok_micros: 300_000,
         out_price_per_mtok_micros: 1_200_000,
@@ -4138,6 +4164,7 @@ async fn sse_keepalive_stream_returns_connection_on_eof_and_discards_on_early_di
         billing_state_path: None,
         tls_server_config: None,
         rpm_limiter: BurstRpmLimiter::new(),
+        tpm_limiter: gateway::billing::BurstTpmLimiter::new(),
         model_prices: ModelPriceTable::new(),
         in_price_per_mtok_micros: 300_000,
         out_price_per_mtok_micros: 1_200_000,
@@ -4291,6 +4318,7 @@ async fn fallback_model_map_rewrites_model_on_failover_and_echoes_request_id_and
             zdr_contract_id: "dpa-map".to_owned(),
             initial_credit_micros: 100_000,
             max_rpm: None,
+            max_tpm: None,
             allowed_models: Vec::new(),
         }],
         upstream_shards: primary_shards,
@@ -4441,6 +4469,7 @@ async fn models_endpoint_filters_response_by_tenant_allowed_models_and_echoes_re
         billing_state_path: None,
         tls_server_config: None,
         rpm_limiter: BurstRpmLimiter::new(),
+        tpm_limiter: gateway::billing::BurstTpmLimiter::new(),
         model_prices: ModelPriceTable::new(),
         in_price_per_mtok_micros: 300_000,
         out_price_per_mtok_micros: 1_200_000,
@@ -4484,4 +4513,258 @@ async fn models_endpoint_filters_response_by_tenant_allowed_models_and_echoes_re
     let _ = tx.send(());
     let _ = gw_task.await;
     up_task.abort();
+}
+
+#[test]
+fn burst_tpm_limiter_enforces_window_and_recovers() {
+    use gateway::billing::BurstTpmLimiter;
+    let lim = BurstTpmLimiter::new();
+    assert!(lim.check_and_record("t1", 100, 60, 1_000).is_ok());
+    assert!(lim.check_and_record("t1", 100, 40, 1_010).is_ok());
+    let Err(reset) = lim.check_and_record("t1", 100, 10, 1_020) else {
+        panic!("must reject over-budget TPM");
+    };
+    assert_eq!(reset, 1_060);
+    // Single request larger than cap must always fail closed.
+    assert!(lim.check_and_record("t1", 100, 101, 2_000).is_err());
+    assert!(lim.check_and_record("t1", 0, 1, 2_000).is_err());
+    // After the 60s window passes, budget frees cleanly.
+    assert!(lim.check_and_record("t1", 100, 50, 1_060).is_ok());
+}
+
+#[tokio::test]
+async fn tpm_limit_returns_429_and_updates_latency_histogram_and_headers() {
+    let up_listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .unwrap_or_else(|e| panic!("bind mock upstream: {e}"));
+    let up_addr = up_listener
+        .local_addr()
+        .unwrap_or_else(|e| panic!("upstream addr: {e}"));
+    let up_task = tokio::spawn(async move {
+        let Ok((mut sock, _)) = up_listener.accept().await else {
+            return;
+        };
+        let mut buf = [0u8; 4096];
+        let _ = sock.read(&mut buf).await;
+        let body = r#"{"id":"chatcmpl-1","choices":[{"message":{"content":"ok"}}],"usage":{"prompt_tokens":10,"completion_tokens":5}}"#;
+        let resp = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        let _ = sock.write_all(resp.as_bytes()).await;
+    });
+
+    let mut tenants = TenantRegistry::new();
+    tenants.register_key(
+        "tenant-tpm",
+        "srx_gw_tpm_test_token_1",
+        GatewayMode::Metered,
+        RiskTier::Standard,
+        "dpa-tpm",
+    );
+    tenants.set_tenant_max_tpm("tenant-tpm", Some(120));
+    let mut shards = UpstreamKeyShards::new();
+    shards.insert(RiskTier::Standard, "up_key_std");
+    let metered = MeteredLedger::new();
+    let _ = metered
+        .credit("tenant-tpm", 1_000_000)
+        .unwrap_or_else(|e| panic!("credit: {e}"));
+    let metrics = Arc::new(GatewayMetrics::default());
+
+    let cfg = Arc::new(GatewayConfig {
+        upstream_base_url: format!("http://{up_addr}"),
+        upstream_provider: "mock".to_owned(),
+        fallback_upstreams: Vec::new(),
+        signing_key_id: "k-tpm".to_owned(),
+        signing_key: SigningKey::from_bytes(&[19u8; 32]),
+        hmac_secret: Zeroizing::new(b"secret-tpm-hmac-key-0123456789".to_vec()),
+        tenants,
+        key_shards: shards,
+        metered,
+        pack: PackLedger::new(PackCaps::default()),
+        health: HostHealthRegistry::new(),
+        metrics: Arc::clone(&metrics),
+        billing_state_path: None,
+        tls_server_config: None,
+        rpm_limiter: gateway::billing::BurstRpmLimiter::new(),
+        tpm_limiter: gateway::billing::BurstTpmLimiter::new(),
+        model_prices: gateway::billing::ModelPriceTable::new(),
+        in_price_per_mtok_micros: 1_000,
+        out_price_per_mtok_micros: 2_000,
+    });
+
+    let gw_listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .unwrap_or_else(|e| panic!("bind gw: {e}"));
+    let gw_addr = gw_listener
+        .local_addr()
+        .unwrap_or_else(|e| panic!("gw addr: {e}"));
+    let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+    let gw_task = tokio::spawn(serve_on_listener_with_shutdown(
+        gw_listener,
+        cfg,
+        async move {
+            let _ = rx.await;
+        },
+    ));
+
+    // Request with max_tokens=50 passes (prefill_est + 50 <= 120).
+    let req_ok_body =
+        r#"{"model":"m1","max_tokens":50,"messages":[{"role":"user","content":"hi"}]}"#;
+    let r_ok = raw_http_request(
+        gw_addr,
+        &format!(
+            "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer srx_gw_tpm_test_token_1\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{req_ok_body}",
+            req_ok_body.len()
+        ),
+    )
+    .await;
+    assert!(r_ok.starts_with("HTTP/1.1 200 "), "{r_ok}");
+
+    // Second request pushes estimated tokens over 120 and returns 429 with nosniff + no-store.
+    let req_deny_body =
+        r#"{"model":"m1","max_tokens":80,"messages":[{"role":"user","content":"hi"}]}"#;
+    let r_deny = raw_http_request(
+        gw_addr,
+        &format!(
+            "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer srx_gw_tpm_test_token_1\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{req_deny_body}",
+            req_deny_body.len()
+        ),
+    )
+    .await;
+    assert!(r_deny.starts_with("HTTP/1.1 429 "), "{r_deny}");
+    assert!(r_deny.contains("retry-after:"), "{r_deny}");
+    assert!(r_deny.contains("x-srx-limit-kind: burst"), "{r_deny}");
+    assert!(
+        r_deny.contains("x-content-type-options: nosniff"),
+        "{r_deny}"
+    );
+    assert!(r_deny.contains("cache-control: no-store"), "{r_deny}");
+
+    let r_health = raw_http_request(
+        gw_addr,
+        "GET /healthz HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+    )
+    .await;
+    assert!(
+        r_health.contains("x-content-type-options: nosniff"),
+        "{r_health}"
+    );
+    assert!(r_health.contains("cache-control: no-store"), "{r_health}");
+
+    let r_metrics = raw_http_request(
+        gw_addr,
+        "GET /metrics HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+    )
+    .await;
+    assert!(r_metrics.starts_with("HTTP/1.1 200 "), "{r_metrics}");
+    assert!(
+        r_metrics.contains("x-content-type-options: nosniff"),
+        "{r_metrics}"
+    );
+    assert!(
+        r_metrics.contains("srx_gateway_requests_tpm_limited_total 1"),
+        "{r_metrics}"
+    );
+    assert!(
+        r_metrics.contains("srx_gateway_requests_rate_limited_total 1"),
+        "{r_metrics}"
+    );
+    assert!(
+        r_metrics.contains("# TYPE srx_gateway_upstream_latency_ms histogram"),
+        "{r_metrics}"
+    );
+    assert!(
+        r_metrics.contains("srx_gateway_upstream_latency_ms_bucket{le=\"+Inf\"} 1"),
+        "{r_metrics}"
+    );
+    assert!(
+        r_metrics.contains("srx_gateway_upstream_latency_ms_count 1"),
+        "{r_metrics}"
+    );
+
+    let _ = tx.send(());
+    let _ = gw_task.await;
+    up_task.abort();
+}
+
+#[test]
+fn config_rejects_unsafe_primary_url_spoofed_loopback_and_zero_max_tpm() {
+    use gateway::server::is_safe_upstream_url;
+    assert!(is_safe_upstream_url("https://api.openai.com/v1"));
+    assert!(is_safe_upstream_url("http://127.0.0.1:8080"));
+    assert!(is_safe_upstream_url("http://localhost:8080/v1"));
+    assert!(is_safe_upstream_url("http://[::1]:8080/v1"));
+    assert!(is_safe_upstream_url("http://[::1]/v1"));
+    assert!(is_safe_upstream_url("http://LOCALHOST:8080"));
+    assert!(!is_safe_upstream_url("http://[]/v1"));
+    assert!(!is_safe_upstream_url("http://api.openai.com/v1"));
+    assert!(!is_safe_upstream_url("http://127.0.0.1.evil.com:8080"));
+    assert!(!is_safe_upstream_url("http://localhost.evil.com"));
+    assert!(!is_safe_upstream_url("http://[::1].evil.com"));
+
+    let dir = std::env::temp_dir().join(format!("srx_gw_wave_m_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap_or_else(|e| panic!("mkdir: {e}"));
+    let cfg_path = dir.join("gw.json");
+    let mut shards = BTreeMap::new();
+    shards.insert(RiskTier::Standard, "UP_STD".to_owned());
+    let base_cfg = GatewayFileConfig {
+        listen: "127.0.0.1:8799".to_owned(),
+        upstream_base_url: "http://127.0.0.1.evil.com".to_owned(),
+        upstream_provider: "mock".to_owned(),
+        fallback_upstreams: Vec::new(),
+        signing_key_id: "k1".to_owned(),
+        signing_key_path: None,
+        signing_key_hex_env: Some("GW_SK".to_owned()),
+        hmac_secret_env: "GW_HMAC".to_owned(),
+        in_price_per_mtok_micros: 100,
+        out_price_per_mtok_micros: 200,
+        model_prices: BTreeMap::new(),
+        pack_caps: PackCaps::default(),
+        tenants: vec![TenantFileEntry {
+            tenant_id: "t1".to_owned(),
+            key_sha256: Some("00".repeat(32)),
+            token_env: None,
+            mode: GatewayMode::Metered,
+            risk_tier: RiskTier::Standard,
+            zdr_contract_id: "dpa-1".to_owned(),
+            initial_credit_micros: 1000,
+            max_rpm: None,
+            max_tpm: None,
+            allowed_models: Vec::new(),
+        }],
+        upstream_shards: shards,
+        billing_state_path: None,
+        tls_cert_path: None,
+        tls_key_path: None,
+        canary: None,
+    };
+    let env = |k: &str| match k {
+        "GW_SK" => Some("11".repeat(32)),
+        "GW_HMAC" => Some("hmac-secret-0123456789abcdef".to_owned()),
+        "UP_STD" => Some("upstream-key".to_owned()),
+        _ => None,
+    };
+
+    let bad_bytes =
+        serde_json::to_vec(&base_cfg).unwrap_or_else(|e| panic!("serialize bad url: {e}"));
+    std::fs::write(&cfg_path, bad_bytes).unwrap_or_else(|e| panic!("write: {e}"));
+    match load_gateway_config_with_env(&cfg_path, env) {
+        Err(err) => assert!(matches!(err, GatewayConfigError::InvalidConfig { .. })),
+        Ok(_) => panic!("must reject spoofed url"),
+    }
+
+    let mut zero_tpm_cfg = base_cfg;
+    zero_tpm_cfg.upstream_base_url = "https://router.huggingface.co".to_owned();
+    zero_tpm_cfg.tenants[0].max_tpm = Some(0);
+    let zero_bytes =
+        serde_json::to_vec(&zero_tpm_cfg).unwrap_or_else(|e| panic!("serialize zero tpm: {e}"));
+    std::fs::write(&cfg_path, zero_bytes).unwrap_or_else(|e| panic!("write: {e}"));
+    match load_gateway_config_with_env(&cfg_path, env) {
+        Err(err) => assert!(matches!(err, GatewayConfigError::InvalidConfig { .. })),
+        Ok(_) => panic!("must reject max_tpm=0"),
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
 }
