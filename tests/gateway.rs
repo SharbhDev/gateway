@@ -5054,3 +5054,213 @@ async fn dial_time_ip_guard_blocks_imds_link_local_multicast_and_mapped_ipv6() {
     let _ = tx.send(());
     let _ = gw_task.await;
 }
+
+#[tokio::test]
+async fn final_upstream_error_status_releases_reservation_and_records_no_pack_usage() {
+    use gateway::billing::{BurstRpmLimiter, BurstTpmLimiter, ModelPriceTable};
+
+    let up_listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .unwrap_or_else(|e| panic!("bind upstream: {e}"));
+    let up_addr = up_listener
+        .local_addr()
+        .unwrap_or_else(|e| panic!("upstream addr: {e}"));
+    let up_task = tokio::spawn(async move {
+        while let Ok((mut tcp, _)) = up_listener.accept().await {
+            let mut buf = vec![0u8; 8192];
+            let n = tcp.read(&mut buf).await.unwrap_or(0);
+            let req = String::from_utf8_lossy(&buf[..n]).to_ascii_lowercase();
+            let json = |status: &str, body: &str| {
+                format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                )
+            };
+            let resp = if req.contains("x-request-id: case-ok") {
+                json(
+                    "200 OK",
+                    r#"{"id":"ok","choices":[],"usage":{"prompt_tokens":100,"completion_tokens":50}}"#,
+                )
+            } else if req.contains("x-request-id: case-401") {
+                json("401 Unauthorized", r#"{"error":{"message":"bad key"}}"#)
+            } else if req.contains("x-request-id: case-400-usage") {
+                json(
+                    "400 Bad Request",
+                    r#"{"error":{"message":"bad"},"usage":{"prompt_tokens":100,"completion_tokens":0}}"#,
+                )
+            } else if req.contains("x-request-id: case-500-html") {
+                let page = format!("<html><body>{}</body></html>", "x".repeat(4000));
+                format!(
+                    "HTTP/1.1 500 Internal Server Error\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{page}",
+                    page.len()
+                )
+            } else if req.contains("x-request-id: case-503-sse") {
+                let data = "data: {\"error\":\"overloaded\"}\n\n";
+                format!(
+                    "HTTP/1.1 503 Service Unavailable\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{data}",
+                    data.len()
+                )
+            } else {
+                json("503 Service Unavailable", r#"{"error":"overloaded"}"#)
+            };
+            let _ = tcp.write_all(resp.as_bytes()).await;
+        }
+    });
+
+    let sk = SigningKey::from_bytes(&[0x5au8; 32]);
+    let mut keys = BTreeMap::new();
+    keys.insert("gw-err".to_owned(), key_hex(&sk));
+    let mut tenants = TenantRegistry::new();
+    tenants.register_key(
+        "t-err-metered",
+        "srx_gw_err_metered",
+        GatewayMode::Metered,
+        RiskTier::Vetted,
+        "dpa-err",
+    );
+    tenants.register_key(
+        "t-err-pack",
+        "srx_gw_err_pack",
+        GatewayMode::Pack,
+        RiskTier::Vetted,
+        "dpa-err",
+    );
+    let mut key_shards = UpstreamKeyShards::new();
+    key_shards.insert(RiskTier::Vetted, "upstream-err-key".to_owned());
+    let metered = MeteredLedger::new();
+    metered
+        .credit("t-err-metered", 1_000_000)
+        .unwrap_or_else(|e| panic!("credit: {e}"));
+    let metered_check = metered.clone();
+    let cfg = Arc::new(GatewayConfig {
+        upstream_base_url: format!("http://{up_addr}"),
+        upstream_provider: "mock-err".to_owned(),
+        signing_key_id: "gw-err".to_owned(),
+        signing_key: sk,
+        hmac_secret: Zeroizing::new(b"0123456789abcdef-err-hmac".to_vec()),
+        tenants,
+        key_shards,
+        metered,
+        pack: PackLedger::new(PackCaps::default()),
+        health: HostHealthRegistry::new(),
+        metrics: Arc::new(GatewayMetrics::default()),
+        billing_state_path: None,
+        tls_server_config: None,
+        rpm_limiter: BurstRpmLimiter::new(),
+        tpm_limiter: BurstTpmLimiter::new(),
+        fallback_upstreams: Vec::new(),
+        model_prices: ModelPriceTable::new(),
+        in_price_per_mtok_micros: 1_000_000,
+        out_price_per_mtok_micros: 2_000_000,
+    });
+    let pack_check = Arc::clone(&cfg);
+
+    let gw_listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .unwrap_or_else(|e| panic!("bind gw: {e}"));
+    let gw_addr = gw_listener
+        .local_addr()
+        .unwrap_or_else(|e| panic!("gw addr: {e}"));
+    let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+    let gw_task = tokio::spawn(serve_on_listener_with_shutdown(gw_listener, cfg, async {
+        let _ = rx.await;
+    }));
+
+    let send_chat = |token: &'static str, req_id: &'static str| async move {
+        let body = r#"{"model":"m","max_tokens":1024,"messages":[{"role":"user","content":"hi"}]}"#;
+        let req = format!(
+            "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {token}\r\nContent-Type: application/json\r\nX-Request-Id: {req_id}\r\nIdempotency-Key: {req_id}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        let mut s = tokio::net::TcpStream::connect(gw_addr)
+            .await
+            .unwrap_or_else(|e| panic!("connect gw: {e}"));
+        s.write_all(req.as_bytes())
+            .await
+            .unwrap_or_else(|e| panic!("write gw: {e}"));
+        let mut resp = String::new();
+        let _ = s.read_to_string(&mut resp).await;
+        resp
+    };
+    let header_val = |resp: &str, name: &str| -> String {
+        resp.lines()
+            .find_map(|line| {
+                let (k, v) = line.split_once(':')?;
+                k.eq_ignore_ascii_case(name).then(|| v.trim().to_owned())
+            })
+            .unwrap_or_default()
+    };
+    let balance = || {
+        metered_check
+            .available_micros("t-err-metered")
+            .unwrap_or_else(|e| panic!("avail: {e}"))
+    };
+
+    // Final error responses without an upstream `usage` object release the whole reservation.
+    for (req_id, status) in [
+        ("case-401", "401"),
+        ("case-500-html", "500"),
+        ("case-503", "503"),
+        ("case-503-sse", "503"),
+    ] {
+        let before = balance();
+        let resp = send_chat("srx_gw_err_metered", req_id).await;
+        assert!(
+            resp.starts_with(&format!("HTTP/1.1 {status} ")),
+            "{req_id}: {resp}"
+        );
+        assert_eq!(balance(), before, "{req_id} charged the tenant: {resp}");
+        if req_id != "case-503-sse" {
+            assert_eq!(header_val(&resp, "x-srx-cost-micros"), "0", "{req_id}");
+            let att = verify_route_attestation_header(
+                &header_val(&resp, "x-srx-route-attestation"),
+                &keys,
+                &BTreeSet::new(),
+                Some(req_id),
+            )
+            .unwrap_or_else(|e| panic!("verify {req_id} att: {e}"));
+            assert_eq!(att.payload.cost_micros, 0, "{req_id}");
+        }
+    }
+
+    // An explicit upstream `usage` object is still billed, also on an error status.
+    let before = balance();
+    let resp = send_chat("srx_gw_err_metered", "case-400-usage").await;
+    assert!(resp.starts_with("HTTP/1.1 400 "), "{resp}");
+    assert_eq!(before - balance(), 100, "{resp}");
+
+    // A 2xx response keeps its usage billing.
+    let before = balance();
+    let resp = send_chat("srx_gw_err_metered", "case-ok").await;
+    assert!(resp.starts_with("HTTP/1.1 200 "), "{resp}");
+    assert_eq!(before - balance(), 200, "{resp}");
+
+    // Pack tenants record no quota usage for final error responses, but do for a 2xx response.
+    let pack_events = || {
+        let now = i64::try_from(
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_secs())
+                .unwrap_or(0),
+        )
+        .unwrap_or(0);
+        pack_check
+            .pack
+            .export_events(now)
+            .unwrap_or_else(|e| panic!("export events: {e}"))
+            .get("t-err-pack")
+            .map_or(0, Vec::len)
+    };
+    for req_id in ["case-500-html", "case-503-sse"] {
+        let resp = send_chat("srx_gw_err_pack", req_id).await;
+        assert!(!resp.starts_with("HTTP/1.1 2"), "{req_id}: {resp}");
+    }
+    assert_eq!(pack_events(), 0);
+    let resp = send_chat("srx_gw_err_pack", "case-ok").await;
+    assert!(resp.starts_with("HTTP/1.1 200 "), "{resp}");
+    assert_eq!(pack_events(), 1);
+
+    let _ = tx.send(());
+    let _ = gw_task.await;
+    up_task.abort();
+}
