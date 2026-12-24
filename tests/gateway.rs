@@ -2138,6 +2138,7 @@ async fn gateway_fails_over_to_healthy_secondary_when_primary_is_quarantined_and
         fallback_upstreams: vec![UpstreamTarget {
             provider: "secondary".to_owned(),
             base_url: format!("http://{secondary_addr}"),
+            key_shards: None,
         }],
         signing_key_id: "gw-fo".to_owned(),
         signing_key: sk,
@@ -2347,6 +2348,7 @@ async fn multi_upstream_canary_probes_all_targets_and_recovers_primary() {
         fallback_upstreams: vec![UpstreamTarget {
             provider: "secondary".to_owned(),
             base_url: format!("http://{secondary_addr}"),
+            key_shards: None,
         }],
         signing_key_id: "gw-mc".to_owned(),
         signing_key: SigningKey::from_bytes(&[0x51u8; 32]),
@@ -2581,6 +2583,7 @@ async fn active_failover_retries_on_dead_primary_and_trips_passive_circuit_break
         fallback_upstreams: vec![UpstreamTarget {
             provider: "secondary".to_owned(),
             base_url: format!("http://{secondary_addr}"),
+            key_shards: None,
         }],
         signing_key_id: "gw-af".to_owned(),
         signing_key: sk,
@@ -2863,4 +2866,263 @@ async fn embeddings_endpoint_proxies_without_cache_key_bills_and_signs_attestati
     let _ = tx.send(());
     let _ = gw_task.await;
     up_task.abort();
+}
+
+#[test]
+fn passive_circuit_breaker_recovers_after_cooldown_and_re_trips_on_failure() {
+    use gateway::canary::{CanaryProbeRecord, CanaryProbeVerdict, HostHealthRegistry};
+
+    let health = HostHealthRegistry::new();
+    assert!(!health.record_connect_failure_at("p", 1_000, 60));
+    assert_eq!(health.consecutive_failures("p"), 1);
+    assert!(!health.is_quarantined_at("p", 1_000));
+
+    assert!(!health.record_connect_failure_at("p", 1_000, 60));
+    assert_eq!(health.consecutive_failures("p"), 2);
+    assert!(!health.is_quarantined_at("p", 1_000));
+
+    // Third failure opens passive cooldown until 1060.
+    assert!(health.record_connect_failure_at("p", 1_000, 60));
+    assert!(health.is_quarantined_at("p", 1_059));
+    // Half-open after cooldown expires.
+    assert!(!health.is_quarantined_at("p", 1_060));
+
+    // Failure in half-open state re-quarantines until 1120.
+    assert!(health.record_connect_failure_at("p", 1_060, 60));
+    assert!(health.is_quarantined_at("p", 1_119));
+    assert!(!health.is_quarantined_at("p", 1_120));
+
+    // Success clears both failure count and passive cooldown.
+    health.record_connect_success("p");
+    assert_eq!(health.consecutive_failures("p"), 0);
+    assert!(!health.is_quarantined_at("p", 1_061));
+
+    // Canary quarantine never expires automatically with time.
+    health.record_probe(&CanaryProbeRecord {
+        upstream_provider: "p".to_owned(),
+        model_id: "m".to_owned(),
+        probe_id: "q1".to_owned(),
+        verdict: CanaryProbeVerdict::QuantizationDegraded,
+        expected_sha256: "a".repeat(64),
+        actual_sha256: "b".repeat(64),
+        checked_utc_secs: 1_000,
+    });
+    assert!(health.is_quarantined_at("p", 999_999));
+    health.record_probe(&CanaryProbeRecord {
+        upstream_provider: "p".to_owned(),
+        model_id: "m".to_owned(),
+        probe_id: "q2".to_owned(),
+        verdict: CanaryProbeVerdict::Healthy,
+        expected_sha256: "a".repeat(64),
+        actual_sha256: "a".repeat(64),
+        checked_utc_secs: 1_001,
+    });
+    assert!(!health.is_quarantined_at("p", 1_001));
+}
+
+#[tokio::test]
+async fn http_503_active_failover_uses_fallback_key_shard_and_trips_passive_breaker() {
+    use gateway::billing::PackCaps;
+    use gateway::config::{
+        FallbackUpstreamFileEntry, GatewayFileConfig, TenantFileEntry,
+        load_gateway_runtime_with_env,
+    };
+    use gateway::server::serve_on_listener_with_shutdown;
+    use std::sync::Mutex;
+
+    let primary_listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .unwrap_or_else(|e| panic!("bind primary: {e}"));
+    let primary_addr = primary_listener
+        .local_addr()
+        .unwrap_or_else(|e| panic!("primary addr: {e}"));
+    let primary_task = tokio::spawn(async move {
+        while let Ok((mut tcp, _)) = primary_listener.accept().await {
+            let mut buf = vec![0u8; 4096];
+            let _ = tcp.read(&mut buf).await;
+            let body = r#"{"error":"overloaded"}"#;
+            let resp = format!(
+                "HTTP/1.1 503 Service Unavailable\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = tcp.write_all(resp.as_bytes()).await;
+        }
+    });
+
+    let captured_sec = Arc::new(Mutex::new(String::new()));
+    let captured_sec_srv = Arc::clone(&captured_sec);
+    let secondary_listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .unwrap_or_else(|e| panic!("bind secondary: {e}"));
+    let secondary_addr = secondary_listener
+        .local_addr()
+        .unwrap_or_else(|e| panic!("secondary addr: {e}"));
+    let secondary_task = tokio::spawn(async move {
+        while let Ok((mut tcp, _)) = secondary_listener.accept().await {
+            let mut buf = vec![0u8; 4096];
+            let n = tcp.read(&mut buf).await.unwrap_or(0);
+            if let Ok(mut g) = captured_sec_srv.lock() {
+                *g = String::from_utf8_lossy(&buf[..n]).into_owned();
+            }
+            let body = r#"{"id":"sec503","choices":[{"message":{"content":"secondary-503-ok"}}],"usage":{"prompt_tokens":100,"completion_tokens":50}}"#;
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = tcp.write_all(resp.as_bytes()).await;
+        }
+    });
+
+    let dir = std::env::temp_dir().join(format!("srx_gw_wave_g_503_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap_or_else(|e| panic!("mkdir: {e}"));
+
+    let mut primary_shards = BTreeMap::new();
+    primary_shards.insert(RiskTier::Vetted, "SRX_TEST_503_PRI_KEY".to_owned());
+    let mut secondary_shards = BTreeMap::new();
+    secondary_shards.insert(RiskTier::Vetted, "SRX_TEST_503_SEC_KEY".to_owned());
+
+    let sk = SigningKey::from_bytes(&[0x61u8; 32]);
+    let seed_hex: String = sk.to_bytes().iter().map(|b| format!("{b:02x}")).collect();
+    let mut keys = BTreeMap::new();
+    keys.insert("gw-503".to_owned(), key_hex(&sk));
+
+    let file_cfg = GatewayFileConfig {
+        listen: "127.0.0.1:0".to_owned(),
+        upstream_base_url: format!("http://{primary_addr}"),
+        upstream_provider: "primary".to_owned(),
+        fallback_upstreams: vec![FallbackUpstreamFileEntry {
+            provider: "secondary".to_owned(),
+            base_url: format!("http://{secondary_addr}"),
+            upstream_shards: secondary_shards,
+        }],
+        signing_key_id: "gw-503".to_owned(),
+        signing_key_path: None,
+        signing_key_hex_env: Some("SRX_TEST_503_SIGN".to_owned()),
+        hmac_secret_env: "SRX_TEST_503_HMAC".to_owned(),
+        in_price_per_mtok_micros: 300_000,
+        out_price_per_mtok_micros: 1_200_000,
+        pack_caps: PackCaps::default(),
+        tenants: vec![TenantFileEntry {
+            tenant_id: "t-503".to_owned(),
+            key_sha256: None,
+            token_env: Some("SRX_TEST_503_TENANT".to_owned()),
+            mode: GatewayMode::Metered,
+            risk_tier: RiskTier::Vetted,
+            zdr_contract_id: "dpa-503".to_owned(),
+            initial_credit_micros: 1_000_000,
+            max_rpm: None,
+        }],
+        upstream_shards: primary_shards,
+        billing_state_path: None,
+        tls_cert_path: None,
+        tls_key_path: None,
+        canary: None,
+    };
+    let cfg_path = dir.join("gateway.json");
+    std::fs::write(
+        &cfg_path,
+        serde_json::to_string_pretty(&file_cfg).unwrap_or_default(),
+    )
+    .unwrap_or_else(|e| panic!("write cfg: {e}"));
+
+    let (_listen, cfg, _) = load_gateway_runtime_with_env(&cfg_path, |name| match name {
+        "SRX_TEST_503_SIGN" => Some(seed_hex.clone()),
+        "SRX_TEST_503_HMAC" => Some("0123456789abcdef-hmac-503".to_owned()),
+        "SRX_TEST_503_PRI_KEY" => Some("primary-secret-key".to_owned()),
+        "SRX_TEST_503_SEC_KEY" => Some("secondary-secret-key".to_owned()),
+        "SRX_TEST_503_TENANT" => Some("srx_gw_503_tenant_token".to_owned()),
+        _ => None,
+    })
+    .unwrap_or_else(|e| panic!("load config: {e}"));
+    let health = cfg.health.clone();
+    let cfg = Arc::new(cfg);
+
+    let gw_listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .unwrap_or_else(|e| panic!("bind gw: {e}"));
+    let gw_addr = gw_listener
+        .local_addr()
+        .unwrap_or_else(|e| panic!("gw addr: {e}"));
+    let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+    let gw_task = tokio::spawn(serve_on_listener_with_shutdown(gw_listener, cfg, async {
+        let _ = rx.await;
+    }));
+
+    let send_raw = |req: String| async move {
+        let mut s = tokio::net::TcpStream::connect(gw_addr)
+            .await
+            .unwrap_or_else(|e| panic!("connect gw: {e}"));
+        s.write_all(req.as_bytes())
+            .await
+            .unwrap_or_else(|e| panic!("write gw: {e}"));
+        let mut resp = String::new();
+        let _ = s.read_to_string(&mut resp).await;
+        resp
+    };
+    let post_chat = |req_id: &str| {
+        let body = r#"{"model":"m","messages":[{"role":"user","content":"hi"}]}"#;
+        format!(
+            "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer srx_gw_503_tenant_token\r\nContent-Type: application/json\r\nX-Request-Id: {req_id}\r\nIdempotency-Key: {req_id}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        )
+    };
+    let header_val = |resp: &str, name: &str| -> String {
+        resp.lines()
+            .find_map(|line| {
+                let (k, v) = line.split_once(':')?;
+                if k.eq_ignore_ascii_case(name) {
+                    Some(v.trim().to_owned())
+                } else {
+                    None
+                }
+            })
+            .unwrap_or_default()
+    };
+
+    for req_id in ["fo503-1", "fo503-2", "fo503-3"] {
+        let resp = send_raw(post_chat(req_id)).await;
+        assert!(resp.starts_with("HTTP/1.1 200 "), "{req_id}: {resp}");
+        assert!(resp.contains("secondary-503-ok"), "{req_id}: {resp}");
+        assert_eq!(header_val(&resp, "x-srx-upstream-provider"), "secondary");
+        assert_eq!(header_val(&resp, "x-srx-sticky-hit"), "false");
+        let att = verify_route_attestation_header(
+            &header_val(&resp, "x-srx-route-attestation"),
+            &keys,
+            &BTreeSet::new(),
+            Some(req_id),
+        )
+        .unwrap_or_else(|e| panic!("verify {req_id} att: {e}"));
+        assert_eq!(att.payload.upstream_provider, "secondary");
+    }
+
+    let sec_req = captured_sec
+        .lock()
+        .map(|g| g.to_ascii_lowercase())
+        .unwrap_or_default();
+    assert!(
+        sec_req.contains("authorization: bearer secondary-secret-key"),
+        "{sec_req}"
+    );
+    assert!(!sec_req.contains("primary-secret-key"), "{sec_req}");
+    assert!(health.is_quarantined("primary"));
+
+    let metrics = send_raw(
+        "GET /metrics HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n".to_owned(),
+    )
+    .await;
+    assert!(
+        metrics.contains("srx_gateway_passive_quarantines_total 1"),
+        "{metrics}"
+    );
+    assert!(
+        metrics.contains("srx_gateway_upstream_failovers_total 3"),
+        "{metrics}"
+    );
+
+    let _ = tx.send(());
+    let _ = gw_task.await;
+    primary_task.abort();
+    secondary_task.abort();
+    let _ = std::fs::remove_dir_all(&dir);
 }

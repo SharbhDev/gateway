@@ -5,6 +5,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 const fn default_canary_interval_secs() -> u64 {
     300
@@ -12,6 +13,16 @@ const fn default_canary_interval_secs() -> u64 {
 
 /// Consecutive pre-response transport failures required to passively quarantine a host.
 pub const PASSIVE_FAILURE_THRESHOLD: u32 = 3;
+
+/// Default cooldown window (seconds) before a passively quarantined host is probed again.
+pub const PASSIVE_COOLDOWN_SECS: i64 = 60;
+
+fn now_utc_secs() -> i64 {
+    let dur = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default();
+    i64::try_from(dur.as_secs()).unwrap_or(i64::MAX)
+}
 
 /// Health verdict returned after evaluating a deterministic canary probe.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -133,6 +144,7 @@ pub struct HostHealthRegistry {
     quarantined: Arc<Mutex<BTreeSet<String>>>,
     last_records: Arc<Mutex<BTreeMap<String, CanaryProbeRecord>>>,
     consecutive_failures: Arc<Mutex<BTreeMap<String, u32>>>,
+    passive_quarantined_until: Arc<Mutex<BTreeMap<String, i64>>>,
 }
 
 impl HostHealthRegistry {
@@ -150,6 +162,9 @@ impl HostHealthRegistry {
                     if let Ok(mut counts) = self.consecutive_failures.lock() {
                         counts.remove(&record.upstream_provider);
                     }
+                    if let Ok(mut until_map) = self.passive_quarantined_until.lock() {
+                        until_map.remove(&record.upstream_provider);
+                    }
                 }
                 CanaryProbeVerdict::QuantizationDegraded
                 | CanaryProbeVerdict::FormatCorrupted
@@ -163,9 +178,14 @@ impl HostHealthRegistry {
         }
     }
 
-    /// Records a pre-response transport failure for `provider`.
-    /// Returns `true` only when this failure transitions `provider` into quarantine.
-    pub fn record_connect_failure(&self, provider: &str) -> bool {
+    /// Records a pre-response transport or retryable 5xx failure at `now_secs`.
+    /// Returns `true` only when this failure transitions `provider` into passive cooldown.
+    pub fn record_connect_failure_at(
+        &self,
+        provider: &str,
+        now_secs: i64,
+        cooldown_secs: i64,
+    ) -> bool {
         let new_count = if let Ok(mut counts) = self.consecutive_failures.lock() {
             let entry = counts.entry(provider.to_owned()).or_insert(0);
             *entry = entry.saturating_add(1);
@@ -174,17 +194,31 @@ impl HostHealthRegistry {
             return false;
         };
         if new_count >= PASSIVE_FAILURE_THRESHOLD
-            && let Ok(mut set) = self.quarantined.lock()
+            && let Ok(mut map) = self.passive_quarantined_until.lock()
         {
-            return set.insert(provider.to_owned());
+            let already_active = map.get(provider).is_some_and(|&until| now_secs < until);
+            map.insert(
+                provider.to_owned(),
+                now_secs.saturating_add(cooldown_secs.max(1)),
+            );
+            return !already_active;
         }
         false
     }
 
-    /// Clears consecutive pre-response transport failures after a successful upstream response.
+    /// Records a pre-response transport or retryable 5xx failure using the current UTC clock.
+    /// Returns `true` only when this failure transitions `provider` into passive cooldown.
+    pub fn record_connect_failure(&self, provider: &str) -> bool {
+        self.record_connect_failure_at(provider, now_utc_secs(), PASSIVE_COOLDOWN_SECS)
+    }
+
+    /// Clears consecutive failures and passive cooldown after a successful upstream response.
     pub fn record_connect_success(&self, provider: &str) {
         if let Ok(mut counts) = self.consecutive_failures.lock() {
             counts.remove(provider);
+        }
+        if let Ok(mut map) = self.passive_quarantined_until.lock() {
+            map.remove(provider);
         }
     }
 
@@ -197,11 +231,23 @@ impl HostHealthRegistry {
             .unwrap_or(0)
     }
 
+    /// Returns `true` when `provider` is canary-quarantined or in passive cooldown at `now_secs`.
+    pub fn is_quarantined_at(&self, provider: &str, now_secs: i64) -> bool {
+        let canary_q = self
+            .quarantined
+            .lock()
+            .is_ok_and(|set| set.contains(provider));
+        if canary_q {
+            return true;
+        }
+        self.passive_quarantined_until
+            .lock()
+            .is_ok_and(|map| map.get(provider).is_some_and(|&until| until > now_secs))
+    }
+
     /// Returns `true` when `provider` is currently quarantined.
     pub fn is_quarantined(&self, provider: &str) -> bool {
-        self.quarantined
-            .lock()
-            .is_ok_and(|set| set.contains(provider))
+        self.is_quarantined_at(provider, now_utc_secs())
     }
 
     /// Returns the most recent canary probe record recorded for `provider`.

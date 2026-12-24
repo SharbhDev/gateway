@@ -111,10 +111,12 @@ See [deploy/README.md](deploy/README.md) for hardened container and `systemd` de
 
 Optional `"canary"` block in `gateway.json` enables periodic background probing during `serve` (`interval_secs` floor `10`, automatic quarantine on degraded/corrupted/unreachable responses and recovery on healthy responses).
 
-Optional `"fallback_upstreams"` list (`[{"provider":"secondary","base_url":"https://..."}]`) enables automatic canary-aware failover when the primary upstream is quarantined.
+Optional `"fallback_upstreams"` list (`[{"provider":"secondary","base_url":"https://...","upstream_shards":{"vetted":"SRX_GW_FALLBACK_VETTED"}}]`) enables automatic canary-aware failover when the primary upstream is quarantined.
+Each fallback target may define its own `"upstream_shards"` environment variable map for isolated provider credentials.
 Failover responses set `x-srx-sticky-hit: false`, sign the active provider in `x-srx-route-attestation`, mark `/readyz` as `"degraded":true`, and increment `srx_gateway_upstream_failovers_total`.
-Pre-response transport failures retry the next healthy fallback in the same request.
-Three consecutive transport failures passively quarantine a host and increment `srx_gateway_passive_quarantines_total` until a healthy canary probe restores it.
+Pre-response transport failures and retryable HTTP `502`, `503`, `504`, or `529` responses retry the next healthy fallback in the same request.
+Three consecutive failures passively quarantine a host for 60 seconds and increment `srx_gateway_passive_quarantines_total`.
+Passive cooldown enters half-open state automatically after 60 seconds, while canary quarantines require a healthy canary probe.
 Both `spawn_canary_scheduler` and `srx-gateway canary-once` probe the primary and every fallback target.
 
 Optional `"max_rpm"` on each tenant entry enforces a sliding 60-second burst limit before charging balance or claiming stream slots.

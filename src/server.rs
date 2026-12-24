@@ -13,7 +13,7 @@ use crate::canary::{
     HostHealthRegistry, evaluate_canary_response, extract_assistant_content,
 };
 use crate::metrics::GatewayMetrics;
-use crate::privacy::{TenantRegistry, UpstreamKeyShards, derive_prompt_cache_key};
+use crate::privacy::{RiskTier, TenantRegistry, UpstreamKeyShards, derive_prompt_cache_key};
 use bytes::Bytes;
 use ed25519_dalek::SigningKey;
 use http_body_util::combinators::BoxBody;
@@ -26,7 +26,6 @@ use hyper::service::service_fn;
 use hyper::{Method, Request, Response, StatusCode};
 use hyper_util::rt::TokioIo;
 use rustls::pki_types::ServerName;
-use serde::{Deserialize, Serialize};
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::pin::Pin;
@@ -43,11 +42,21 @@ const UPSTREAM_TIMEOUT: Duration = Duration::from_secs(30);
 static REQ_SEQ: AtomicU64 = AtomicU64::new(1);
 
 /// Secondary upstream target used for automatic canary-aware failover.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[derive(Clone)]
 pub struct UpstreamTarget {
     pub provider: String,
     pub base_url: String,
+    pub key_shards: Option<UpstreamKeyShards>,
+}
+
+impl std::fmt::Debug for UpstreamTarget {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("UpstreamTarget")
+            .field("provider", &self.provider)
+            .field("base_url", &self.base_url)
+            .field("has_key_shards", &self.key_shards.is_some())
+            .finish()
+    }
 }
 
 /// Runtime configuration for the stateless blind-streaming gateway server.
@@ -103,6 +112,24 @@ impl GatewayConfig {
             }
         }
         out
+    }
+
+    /// Resolves the upstream API key shard for `provider` and `tier`, falling back to primary shards.
+    pub fn upstream_key_for(&self, provider: &str, tier: RiskTier) -> Option<&str> {
+        if provider == self.upstream_provider {
+            return self.key_shards.key_for(tier);
+        }
+        if let Some(target) = self
+            .fallback_upstreams
+            .iter()
+            .find(|t| t.provider == provider)
+            && let Some(ref shards) = target.key_shards
+        {
+            return shards
+                .key_for(tier)
+                .or_else(|| self.key_shards.key_for(tier));
+        }
+        self.key_shards.key_for(tier)
     }
 
     /// Atomically persists the billing snapshot when `billing_state_path` is configured.
@@ -583,13 +610,16 @@ async fn handle_request(
                 "invalid gateway API key",
             ));
         };
-        let Some(upstream_key) = cfg.key_shards.key_for(tenant.risk_tier).map(str::to_owned) else {
+        let has_any_key = candidates
+            .iter()
+            .any(|(p, _, _)| cfg.upstream_key_for(p, tenant.risk_tier).is_some());
+        if !has_any_key {
             cfg.metrics.inc(&cfg.metrics.requests_upstream_errors_total);
             return Ok(json_error(
                 StatusCode::SERVICE_UNAVAILABLE,
                 "upstream key shard unavailable",
             ));
-        };
+        }
         let request_id = req
             .headers()
             .get("x-request-id")
@@ -597,8 +627,17 @@ async fn handle_request(
             .filter(|s| !s.is_empty() && s.len() <= 128)
             .map(str::to_owned)
             .unwrap_or_else(next_request_id);
+        let total_candidates = candidates.len();
         let mut last_before_err: Option<String> = None;
-        for (cand_provider, cand_base_url, cand_sticky) in candidates {
+        for (idx, (cand_provider, cand_base_url, cand_sticky)) in candidates.into_iter().enumerate()
+        {
+            let Some(upstream_key) = cfg
+                .upstream_key_for(&cand_provider, tenant.risk_tier)
+                .map(str::to_owned)
+            else {
+                last_before_err = Some("upstream key shard unavailable".to_owned());
+                continue;
+            };
             match send_upstream_request(
                 &cand_base_url,
                 "GET",
@@ -610,7 +649,18 @@ async fn handle_request(
             .await
             {
                 Ok((status, content_type, resp_bytes)) => {
-                    cfg.health.record_connect_success(&cand_provider);
+                    if is_retryable_upstream_status(status) {
+                        if cfg.health.record_connect_failure(&cand_provider) {
+                            cfg.metrics.inc(&cfg.metrics.passive_quarantines_total);
+                        }
+                        if idx + 1 < total_candidates {
+                            last_before_err =
+                                Some(format!("upstream returned status {}", status.as_u16()));
+                            continue;
+                        }
+                    } else {
+                        cfg.health.record_connect_success(&cand_provider);
+                    }
                     if !cand_sticky {
                         cfg.metrics.inc(&cfg.metrics.upstream_failovers_total);
                     }
@@ -693,13 +743,16 @@ async fn handle_request(
             "invalid gateway API key",
         ));
     };
-    let Some(upstream_key) = cfg.key_shards.key_for(tenant.risk_tier).map(str::to_owned) else {
+    let has_any_key = candidates
+        .iter()
+        .any(|(p, _, _)| cfg.upstream_key_for(p, tenant.risk_tier).is_some());
+    if !has_any_key {
         cfg.metrics.inc(&cfg.metrics.requests_upstream_errors_total);
         return Ok(json_error(
             StatusCode::SERVICE_UNAVAILABLE,
             "upstream key shard unavailable",
         ));
-    };
+    }
     let is_bulk_wave = req
         .headers()
         .get("x-srx-bulk-wave")
@@ -854,9 +907,17 @@ async fn handle_request(
         },
     };
 
+    let total_candidates = candidates.len();
     let mut chosen: Option<(String, bool, Response<Incoming>)> = None;
     let mut last_before_err: Option<String> = None;
-    for (cand_provider, cand_base_url, cand_sticky) in candidates {
+    for (idx, (cand_provider, cand_base_url, cand_sticky)) in candidates.into_iter().enumerate() {
+        let Some(upstream_key) = cfg
+            .upstream_key_for(&cand_provider, tenant.risk_tier)
+            .map(str::to_owned)
+        else {
+            last_before_err = Some("upstream key shard unavailable".to_owned());
+            continue;
+        };
         match send_upstream_head(
             &cand_base_url,
             "POST",
@@ -868,7 +929,20 @@ async fn handle_request(
         .await
         {
             Ok(resp) => {
-                cfg.health.record_connect_success(&cand_provider);
+                if is_retryable_upstream_status(resp.status()) {
+                    if cfg.health.record_connect_failure(&cand_provider) {
+                        cfg.metrics.inc(&cfg.metrics.passive_quarantines_total);
+                    }
+                    if idx + 1 < total_candidates {
+                        last_before_err = Some(format!(
+                            "upstream returned status {}",
+                            resp.status().as_u16()
+                        ));
+                        continue;
+                    }
+                } else {
+                    cfg.health.record_connect_success(&cand_provider);
+                }
                 if !cand_sticky {
                     cfg.metrics.inc(&cfg.metrics.upstream_failovers_total);
                 }
@@ -1075,6 +1149,10 @@ async fn handle_request(
     Ok(resp)
 }
 
+fn is_retryable_upstream_status(status: StatusCode) -> bool {
+    matches!(status.as_u16(), 502 | 503 | 504 | 529)
+}
+
 enum UpstreamPostError {
     BeforeResponse(String),
     BodyInterrupted,
@@ -1238,7 +1316,7 @@ async fn run_canary_probe_for_target(
         actual_sha256: String::new(),
         checked_utc_secs: checked,
     };
-    let Some(api_key) = cfg.key_shards.key_for(schedule.risk_tier) else {
+    let Some(api_key) = cfg.upstream_key_for(provider, schedule.risk_tier) else {
         let rec = failed_record(CanaryProbeVerdict::Unreachable);
         cfg.health.record_probe(&rec);
         return rec;

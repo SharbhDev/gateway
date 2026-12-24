@@ -59,6 +59,16 @@ pub enum GatewayConfigError {
     EntropyFailed { detail: String },
 }
 
+/// One fallback upstream entry in [`GatewayFileConfig`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FallbackUpstreamFileEntry {
+    pub provider: String,
+    pub base_url: String,
+    #[serde(default)]
+    pub upstream_shards: BTreeMap<RiskTier, String>,
+}
+
 /// On-disk JSON configuration for a self-hosted `srx-gateway` instance.
 /// Contains zero raw secrets; signing keys and API keys resolve from restricted files or env vars.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -68,7 +78,7 @@ pub struct GatewayFileConfig {
     pub upstream_base_url: String,
     pub upstream_provider: String,
     #[serde(default)]
-    pub fallback_upstreams: Vec<UpstreamTarget>,
+    pub fallback_upstreams: Vec<FallbackUpstreamFileEntry>,
     pub signing_key_id: String,
     #[serde(default)]
     pub signing_key_path: Option<String>,
@@ -510,9 +520,10 @@ where
 
     let mut seen_providers = BTreeSet::new();
     seen_providers.insert(file_cfg.upstream_provider.clone());
-    for target in &file_cfg.fallback_upstreams {
-        let prov = target.provider.trim();
-        let url = target.base_url.trim();
+    let mut fallback_upstreams = Vec::with_capacity(file_cfg.fallback_upstreams.len());
+    for entry in &file_cfg.fallback_upstreams {
+        let prov = entry.provider.trim();
+        let url = entry.base_url.trim();
         if prov.is_empty() || url.is_empty() {
             return Err(GatewayConfigError::InvalidConfig {
                 detail: "fallback_upstreams entries require non-empty provider and base_url"
@@ -535,12 +546,37 @@ where
                 ),
             });
         }
+        let fallback_shards = if entry.upstream_shards.is_empty() {
+            None
+        } else {
+            let mut shards = UpstreamKeyShards::new();
+            for (tier, env_name) in &entry.upstream_shards {
+                let val = Zeroizing::new(env_lookup(env_name).ok_or_else(|| {
+                    GatewayConfigError::MissingSecretEnv {
+                        name: env_name.clone(),
+                    }
+                })?);
+                if val.trim().is_empty() {
+                    return Err(GatewayConfigError::EmptySecret {
+                        field: env_name.clone(),
+                        min_bytes: 1,
+                    });
+                }
+                shards.insert(*tier, val.trim().to_owned());
+            }
+            Some(shards)
+        };
+        fallback_upstreams.push(UpstreamTarget {
+            provider: entry.provider.clone(),
+            base_url: entry.base_url.clone(),
+            key_shards: fallback_shards,
+        });
     }
 
     let cfg = GatewayConfig {
         upstream_base_url: file_cfg.upstream_base_url,
         upstream_provider: file_cfg.upstream_provider,
-        fallback_upstreams: file_cfg.fallback_upstreams,
+        fallback_upstreams,
         signing_key_id: file_cfg.signing_key_id,
         signing_key,
         hmac_secret,
