@@ -285,6 +285,7 @@ struct BlindSseStreamBody {
     line_buf: Vec<u8>,
     line_overflow: bool,
     observed_usage: Option<(u64, u64, u64)>,
+    status_success: bool,
     settled: bool,
     cfg: Arc<GatewayConfig>,
     mode: GatewayMode,
@@ -352,14 +353,17 @@ impl BlindSseStreamBody {
             self.process_sse_line();
         }
         self.line_buf.clear();
-        let (in_tok, out_tok, cached_tok) = self.observed_usage.unwrap_or_else(|| {
-            let est_out = if self.bytes_forwarded == 0 {
-                0
-            } else {
-                (self.bytes_forwarded / 4).max(1)
-            };
-            (self.prefill_est, est_out, 0)
+        let usage = self.observed_usage.or_else(|| {
+            self.status_success.then(|| {
+                let est_out = if self.bytes_forwarded == 0 {
+                    0
+                } else {
+                    (self.bytes_forwarded / 4).max(1)
+                };
+                (self.prefill_est, est_out, 0)
+            })
         });
+        let (in_tok, out_tok, cached_tok) = usage.unwrap_or_default();
         let uncached_in_tok = in_tok.saturating_sub(cached_tok);
         let cached_in_cost =
             estimate_worst_case_micros(cached_tok, self.in_price_per_mtok_micros, 0, 0);
@@ -385,11 +389,12 @@ impl BlindSseStreamBody {
             GatewayMode::Pack => {
                 let weighted = weighted_pack_micros(cached_in_cost, PackWorkClass::CacheHit)
                     .saturating_add(weighted_pack_micros(uncached_and_out_cost, self.work_class));
-                if self
-                    .cfg
-                    .pack
-                    .record_usage(&self.tenant_id, weighted, now_utc_secs())
-                    .is_ok()
+                if usage.is_some()
+                    && self
+                        .cfg
+                        .pack
+                        .record_usage(&self.tenant_id, weighted, now_utc_secs())
+                        .is_ok()
                 {
                     self.cfg
                         .metrics
@@ -1356,7 +1361,11 @@ async fn handle_request(
         .starts_with("text/event-stream");
     if is_sse {
         cfg.metrics.inc(&cfg.metrics.requests_sse_total);
-        let prefill_cost = estimate_worst_case_micros(prefill_est, in_price_per_mtok_micros, 0, 0);
+        let prefill_cost = if status.is_success() {
+            estimate_worst_case_micros(prefill_est, in_price_per_mtok_micros, 0, 0)
+        } else {
+            0
+        };
         let att_payload = RouteAttestationPayload {
             request_id: request_id.clone(),
             upstream_provider: sel_provider.clone(),
@@ -1383,6 +1392,7 @@ async fn handle_request(
             line_buf: Vec::new(),
             line_overflow: false,
             observed_usage: None,
+            status_success: status.is_success(),
             settled: false,
             cfg: Arc::clone(&cfg),
             mode: tenant.mode,
@@ -1450,14 +1460,19 @@ async fn handle_request(
             }
         };
 
-    let (in_tok, out_tok, cached_tok) = extract_usage_tokens(&resp_bytes).unwrap_or_else(|| {
-        let est_out = if is_embeddings {
-            0
-        } else {
-            u64::try_from(resp_bytes.len() / 4).unwrap_or(1).max(1)
-        };
-        (prefill_est, est_out, 0)
+    // A final non-2xx response without an upstream `usage` object is not billed: the
+    // reservation is released and the error body is never counted as output tokens.
+    let usage = extract_usage_tokens(&resp_bytes).or_else(|| {
+        status.is_success().then(|| {
+            let est_out = if is_embeddings {
+                0
+            } else {
+                u64::try_from(resp_bytes.len() / 4).unwrap_or(1).max(1)
+            };
+            (prefill_est, est_out, 0)
+        })
     });
+    let (in_tok, out_tok, cached_tok) = usage.unwrap_or_default();
     let uncached_in_tok = in_tok.saturating_sub(cached_tok);
     let cached_in_cost = estimate_worst_case_micros(cached_tok, in_price_per_mtok_micros, 0, 0);
     let uncached_and_out_cost = estimate_worst_case_micros(
@@ -1485,7 +1500,8 @@ async fn handle_request(
         GatewayMode::Pack => {
             let weighted = weighted_pack_micros(cached_in_cost, PackWorkClass::CacheHit)
                 .saturating_add(weighted_pack_micros(uncached_and_out_cost, work_class));
-            let st = cfg.pack.record_usage(&tenant.tenant_id, weighted, now).ok();
+            let st =
+                usage.and_then(|_| cfg.pack.record_usage(&tenant.tenant_id, weighted, now).ok());
             if let Some(s) = st {
                 cfg.metrics
                     .add(&cfg.metrics.pack_weighted_micros_total, weighted);
