@@ -81,7 +81,14 @@ pub const AMBER_THRESHOLD_HIGH_BPS: u16 = 9_500;
 const WINDOW_BURST_SECS: i64 = 60;
 const WINDOW_5H_SECS: i64 = 5 * 3600;
 const WINDOW_30D_SECS: i64 = 30 * 86_400;
+const MAX_FUTURE_SKEW_SECS: i64 = 60;
 const MAX_IDEMPOTENCY_ENTRIES: usize = 4_096;
+const MAX_PACK_EVENTS_PER_TENANT: usize = 65_536;
+
+fn is_within_pack_window(ts: i64, now_secs: i64) -> bool {
+    ts <= now_secs.saturating_add(MAX_FUTURE_SKEW_SECS)
+        && now_secs.saturating_sub(ts) < WINDOW_30D_SECS
+}
 
 /// Non-colliding billing modes exposed by Sharbh Gateway (`ADR-0014`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -186,6 +193,8 @@ pub enum BillingError {
     },
     #[error("duplicate idempotency key '{key}' already active or settled")]
     DuplicateIdempotencyKey { key: String },
+    #[error("active reservation cap ({max}) reached")]
+    ReservationLimitExceeded { max: usize },
     #[error("unknown reservation id '{id}'")]
     UnknownReservation { id: String },
     #[error("bulk DarkFactory/Refinery wave denied on pack tier")]
@@ -262,7 +271,12 @@ impl ModelPriceTable {
 
     /// Atomically replaces all pricing overrides from `other` during live config reload.
     pub fn replace_from(&self, other: &Self) {
-        let snapshot = other.inner.read().map(|m| m.clone()).unwrap_or_default();
+        if Arc::ptr_eq(&self.inner, &other.inner) {
+            return;
+        }
+        let Ok(snapshot) = other.inner.read().map(|m| m.clone()) else {
+            return;
+        };
         if let Ok(mut map) = self.inner.write() {
             *map = snapshot;
         }
@@ -353,7 +367,7 @@ impl MeteredLedger {
         }
         let acct = st
             .accounts
-            .get_mut(tenant_id)
+            .get(tenant_id)
             .ok_or(BillingError::InsufficientBalance {
                 needed_micros: worst_case_micros,
                 available_micros: 0,
@@ -365,14 +379,32 @@ impl MeteredLedger {
                 available_micros: available,
             });
         }
+        let mut scanned = 0usize;
+        let max_scan = st.idempotency_order.len();
+        while st.reservations.len() >= MAX_IDEMPOTENCY_ENTRIES && scanned < max_scan {
+            let Some(oldest) = st.idempotency_order.pop_front() else {
+                break;
+            };
+            scanned += 1;
+            if st.reservations.get(&oldest).is_some_and(|r| r.settled) {
+                st.reservations.remove(&oldest);
+            } else {
+                st.idempotency_order.push_back(oldest);
+            }
+        }
+        if st.reservations.len() >= MAX_IDEMPOTENCY_ENTRIES {
+            return Err(BillingError::ReservationLimitExceeded {
+                max: MAX_IDEMPOTENCY_ENTRIES,
+            });
+        }
+        let Some(acct) = st.accounts.get_mut(tenant_id) else {
+            return Err(BillingError::InsufficientBalance {
+                needed_micros: worst_case_micros,
+                available_micros: 0,
+            });
+        };
         acct.reserved_micros = acct.reserved_micros.saturating_add(worst_case_micros);
         let remaining = acct.balance_micros.saturating_sub(acct.reserved_micros);
-        if st.idempotency_order.len() >= MAX_IDEMPOTENCY_ENTRIES
-            && let Some(oldest) = st.idempotency_order.pop_front()
-            && st.reservations.get(&oldest).is_some_and(|r| r.settled)
-        {
-            st.reservations.remove(&oldest);
-        }
         st.idempotency_order.push_back(idempotency_key.to_owned());
         st.reservations.insert(
             idempotency_key.to_owned(),
@@ -396,14 +428,20 @@ impl MeteredLedger {
             .inner
             .lock()
             .map_err(|_| BillingError::InternalLockPoisoned)?;
-        let res = st.reservations.get_mut(idempotency_key).ok_or_else(|| {
-            BillingError::UnknownReservation {
-                id: idempotency_key.to_owned(),
-            }
-        })?;
-        if res.settled {
-            let tenant_id = res.tenant_id.clone();
-            let settled_micros = res.settled_micros;
+        let (already_settled, tenant_id, reserved, settled_micros) = {
+            let res = st.reservations.get(idempotency_key).ok_or_else(|| {
+                BillingError::UnknownReservation {
+                    id: idempotency_key.to_owned(),
+                }
+            })?;
+            (
+                res.settled,
+                res.tenant_id.clone(),
+                res.reserved_micros,
+                res.settled_micros,
+            )
+        };
+        if already_settled {
             let remaining = st
                 .accounts
                 .get(&tenant_id)
@@ -411,11 +449,16 @@ impl MeteredLedger {
                 .unwrap_or(0);
             return Ok((settled_micros, remaining));
         }
-        let charge = actual_consumed_micros.min(res.reserved_micros);
-        let tenant_id = res.tenant_id.clone();
-        let reserved = res.reserved_micros;
-        res.settled = true;
-        res.settled_micros = charge;
+        if !st.accounts.contains_key(&tenant_id) {
+            return Err(BillingError::UnknownReservation {
+                id: idempotency_key.to_owned(),
+            });
+        }
+        let charge = actual_consumed_micros.min(reserved);
+        if let Some(res) = st.reservations.get_mut(idempotency_key) {
+            res.settled = true;
+            res.settled_micros = charge;
+        }
         let acct =
             st.accounts
                 .get_mut(&tenant_id)
@@ -572,7 +615,21 @@ impl PackLedger {
             .lock()
             .map_err(|_| BillingError::InternalLockPoisoned)?;
         let tenant = st.tenants.entry(tenant_id.to_owned()).or_default();
-        tenant.events.push((now_secs, weighted_micros));
+        tenant
+            .events
+            .retain(|(ts, _)| is_within_pack_window(*ts, now_secs));
+        if tenant.events.len() >= MAX_PACK_EVENTS_PER_TENANT {
+            let total: u64 = tenant
+                .events
+                .iter()
+                .fold(0u64, |acc, &(_, m)| acc.saturating_add(m));
+            tenant.events.clear();
+            tenant
+                .events
+                .push((now_secs, total.saturating_add(weighted_micros)));
+        } else {
+            tenant.events.push((now_secs, weighted_micros));
+        }
         Ok(self.compute_status(tenant, now_secs))
     }
 
@@ -591,7 +648,7 @@ impl PackLedger {
                 .events
                 .iter()
                 .copied()
-                .filter(|(ts, _)| now_secs.saturating_sub(*ts) < WINDOW_30D_SECS)
+                .filter(|(ts, _)| is_within_pack_window(*ts, now_secs))
                 .collect();
             if !kept.is_empty() {
                 out.insert(tenant_id.clone(), kept);
@@ -611,11 +668,16 @@ impl PackLedger {
             .lock()
             .map_err(|_| BillingError::InternalLockPoisoned)?;
         for (tenant_id, list) in events {
-            let kept: Vec<(i64, u64)> = list
+            let mut kept: Vec<(i64, u64)> = list
                 .iter()
                 .copied()
-                .filter(|(ts, _)| now_secs.saturating_sub(*ts) < WINDOW_30D_SECS)
+                .filter(|(ts, _)| is_within_pack_window(*ts, now_secs))
                 .collect();
+            if kept.len() > MAX_PACK_EVENTS_PER_TENANT {
+                let total: u64 = kept.iter().fold(0u64, |acc, &(_, m)| acc.saturating_add(m));
+                kept.clear();
+                kept.push((now_secs, total));
+            }
             if !kept.is_empty() {
                 st.tenants.insert(
                     tenant_id.clone(),
@@ -648,7 +710,7 @@ impl PackLedger {
     ) -> Result<PackQuotaStatus, BillingError> {
         tenant
             .events
-            .retain(|(ts, _)| now_secs.saturating_sub(*ts) < WINDOW_30D_SECS);
+            .retain(|(ts, _)| is_within_pack_window(*ts, now_secs));
         let (burst_used, h5_used, d30_used) = sum_windows(&tenant.events, now_secs);
         if burst_used >= self.caps.burst_micros {
             return Err(BillingError::PackQuotaExhausted {
@@ -674,7 +736,7 @@ impl PackLedger {
     fn compute_status(&self, tenant: &mut PackTenantState, now_secs: i64) -> PackQuotaStatus {
         tenant
             .events
-            .retain(|(ts, _)| now_secs.saturating_sub(*ts) < WINDOW_30D_SECS);
+            .retain(|(ts, _)| is_within_pack_window(*ts, now_secs));
         let (burst_used, h5_used, d30_used) = sum_windows(&tenant.events, now_secs);
         let ratio_h5 = ratio_bps(h5_used, self.caps.rolling_5h_micros);
         let ratio_30d = ratio_bps(d30_used, self.caps.rolling_30d_micros);
@@ -730,6 +792,9 @@ fn sum_windows(events: &[(i64, u64)], now_secs: i64) -> (u64, u64, u64) {
     let mut h5 = 0u64;
     let mut d30 = 0u64;
     for &(ts, micros) in events {
+        if !is_within_pack_window(ts, now_secs) {
+            continue;
+        }
         let age = now_secs.saturating_sub(ts);
         if age < WINDOW_30D_SECS {
             d30 = d30.saturating_add(micros);
@@ -1012,6 +1077,9 @@ impl BurstTpmLimiter {
         let Ok(mut map) = self.inner.lock() else {
             return Err(now_secs.saturating_add(WINDOW_BURST_SECS));
         };
+        if requested_tokens == 0 {
+            return Ok(());
+        }
         let queue = map.entry(tenant_id.to_owned()).or_default();
         let cutoff = now_secs.saturating_sub(WINDOW_BURST_SECS);
         while let Some(&(oldest_ts, _)) = queue.front() {
@@ -1100,5 +1168,86 @@ mod tests {
         }
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn model_price_table_replace_from_handles_self_and_poisoned_source() {
+        let table = ModelPriceTable::new();
+        let override_price = ModelPrice {
+            in_price_per_mtok_micros: 123,
+            out_price_per_mtok_micros: 456,
+        };
+        table.insert("m1", override_price);
+        table.replace_from(&table);
+        assert_eq!(table.price_for("m1", 1, 2), (123, 456));
+
+        let poisoned = ModelPriceTable::new();
+        let _ = std::panic::catch_unwind(|| {
+            let _guard = poisoned.inner.write();
+            panic!("poison model price table");
+        });
+        table.replace_from(&poisoned);
+        assert_eq!(table.price_for("m1", 1, 2), (123, 456));
+    }
+
+    #[test]
+    fn metered_ledger_caps_unsettled_reservations_and_evicts_settled_entries() {
+        let ledger = MeteredLedger::new();
+        assert!(ledger.credit("t1", 1_000_000).is_ok());
+
+        assert!(ledger.reserve("t1", "unsettled-0", 1).is_ok());
+        for i in 1..MAX_IDEMPOTENCY_ENTRIES {
+            let key = format!("k-{i}");
+            assert!(ledger.reserve("t1", &key, 1).is_ok());
+            assert!(ledger.settle(&key, 1).is_ok());
+        }
+        // Evicting settled keys must preserve the active unsettled reservation while keeping
+        // the map bounded and allowing new reservations.
+        assert!(ledger.reserve("t1", "after-evict", 1).is_ok());
+        assert_eq!(
+            ledger.settle("unsettled-0", 1).ok().map(|(c, _)| c),
+            Some(1)
+        );
+        assert!(ledger.settle("after-evict", 1).is_ok());
+
+        let full = MeteredLedger::new();
+        assert!(full.credit("t1", 1_000_000).is_ok());
+        for i in 0..MAX_IDEMPOTENCY_ENTRIES {
+            assert!(full.reserve("t1", &format!("active-{i}"), 1).is_ok());
+        }
+        assert_eq!(
+            full.reserve("t1", "overflow", 1),
+            Err(BillingError::ReservationLimitExceeded {
+                max: MAX_IDEMPOTENCY_ENTRIES,
+            })
+        );
+    }
+
+    #[test]
+    fn pack_ledger_ignores_far_future_snapshot_events_and_tpm_skips_zero_tokens() {
+        let pack = PackLedger::new(PackCaps {
+            burst_micros: 100,
+            rolling_5h_micros: 500,
+            rolling_30d_micros: 1_000,
+            max_concurrent_streams: 2,
+        });
+        let mut snapshot = BTreeMap::new();
+        snapshot.insert("t1".to_owned(), vec![(10_000, 999), (1_000, 10)]);
+        assert!(pack.restore_events(&snapshot, 1_000).is_ok());
+        let (_guard, status) = pack
+            .acquire_stream("t1", false, 1_000)
+            .unwrap_or_else(|e| panic!("far-future event should be ignored: {e}"));
+        assert_eq!(status.state, QuotaBackpressureState::Green);
+
+        let tpm = BurstTpmLimiter::new();
+        for _ in 0..10 {
+            assert!(tpm.check_and_record("t1", 100, 0, 1_000).is_ok());
+        }
+        let len = tpm
+            .inner
+            .lock()
+            .map(|m| m.get("t1").map_or(0, VecDeque::len))
+            .unwrap_or(usize::MAX);
+        assert_eq!(len, 0);
     }
 }
