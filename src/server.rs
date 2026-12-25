@@ -676,16 +676,21 @@ fn inject_prompt_cache_key(body: &[u8], cache_key: &str) -> (Bytes, String, u64,
         .to_owned();
     let max_out = val
         .get("max_output_tokens")
+        .or_else(|| val.get("max_completion_tokens"))
         .or_else(|| val.get("max_tokens"))
         .and_then(|v| v.as_u64())
         .unwrap_or(1_024)
         .min(65_536);
     let prefill_est = u64::try_from(body.len() / 4).unwrap_or(1).max(1);
     if let Some(obj) = val.as_object_mut() {
-        obj.insert(
-            "prompt_cache_key".to_owned(),
-            serde_json::Value::String(cache_key.to_owned()),
-        );
+        if cache_key.is_empty() {
+            obj.remove("prompt_cache_key");
+        } else {
+            obj.insert(
+                "prompt_cache_key".to_owned(),
+                serde_json::Value::String(cache_key.to_owned()),
+            );
+        }
     }
     let out = serde_json::to_vec(&val).unwrap_or_else(|_| body.to_vec());
     (Bytes::from(out), model, prefill_est, max_out)
@@ -967,6 +972,7 @@ async fn handle_request(
             .unwrap_or_else(next_request_id);
         let total_candidates = candidates.len();
         let mut last_before_err: Option<String> = None;
+        let mut saw_timeout = false;
         for (idx, (cand_provider, cand_base_url, cand_sticky)) in candidates.into_iter().enumerate()
         {
             let Some(upstream_key) = cfg
@@ -1036,9 +1042,7 @@ async fn handle_request(
                     last_before_err = Some(msg);
                 }
                 Err(UpstreamPostError::ResponseTimeout) => {
-                    if cfg.health.record_connect_failure(&cand_provider) {
-                        cfg.metrics.inc(&cfg.metrics.passive_quarantines_total);
-                    }
+                    saw_timeout = true;
                     last_before_err = Some("upstream response timed out".to_owned());
                 }
                 Err(UpstreamPostError::BodyInterrupted) => {
@@ -1051,6 +1055,12 @@ async fn handle_request(
             }
         }
         cfg.metrics.inc(&cfg.metrics.requests_upstream_errors_total);
+        if saw_timeout {
+            return Ok(json_error(
+                StatusCode::GATEWAY_TIMEOUT,
+                "upstream response timed out",
+            ));
+        }
         return Ok(json_error(
             StatusCode::BAD_GATEWAY,
             &last_before_err.unwrap_or_else(|| "upstream connect failed".to_owned()),
@@ -1546,8 +1556,12 @@ async fn handle_request(
         GatewayMode::Pack => {
             let weighted = weighted_pack_micros(cached_in_cost, PackWorkClass::CacheHit)
                 .saturating_add(weighted_pack_micros(uncached_and_out_cost, work_class));
-            let st =
-                usage.and_then(|_| cfg.pack.record_usage(&tenant.tenant_id, weighted, now).ok());
+            let settled_at = now_utc_secs();
+            let st = usage.and_then(|_| {
+                cfg.pack
+                    .record_usage(&tenant.tenant_id, weighted, settled_at)
+                    .ok()
+            });
             if let Some(s) = st {
                 cfg.metrics
                     .add(&cfg.metrics.pack_weighted_micros_total, weighted);
@@ -2173,8 +2187,8 @@ where
 #[cfg(test)]
 mod hardening_tests {
     use super::{
-        collect_bounded_body, is_allowed_upstream_ip, is_safe_request_id, is_safe_upstream_url,
-        parse_upstream_url,
+        collect_bounded_body, inject_prompt_cache_key, is_allowed_upstream_ip, is_safe_request_id,
+        is_safe_upstream_url, parse_upstream_url,
     };
     use bytes::Bytes;
     use http_body_util::Full;
@@ -2231,5 +2245,28 @@ mod hardening_tests {
 
         let too_big = collect_bounded_body(Full::new(Bytes::from_static(b"hello!")), 5).await;
         assert!(too_big.is_err());
+    }
+
+    #[test]
+    fn inject_prompt_cache_key_accounts_for_max_completion_tokens_and_strips_on_empty_key() {
+        let req = br#"{"model":"o3","max_completion_tokens":8192,"prompt_cache_key":"attacker"}"#;
+        let (out, model, _prefill, max_out) = inject_prompt_cache_key(req, "hmac_key_1");
+        assert_eq!(model, "o3");
+        assert_eq!(max_out, 8192);
+        let parsed: serde_json::Value =
+            serde_json::from_slice(&out).unwrap_or_else(|e| panic!("json: {e}"));
+        assert_eq!(
+            parsed.get("prompt_cache_key").and_then(|v| v.as_str()),
+            Some("hmac_key_1")
+        );
+
+        let (stripped, _, _, capped) = inject_prompt_cache_key(
+            br#"{"model":"o3","max_completion_tokens":999999,"prompt_cache_key":"attacker"}"#,
+            "",
+        );
+        assert_eq!(capped, 65_536);
+        let parsed_stripped: serde_json::Value =
+            serde_json::from_slice(&stripped).unwrap_or_else(|e| panic!("json: {e}"));
+        assert!(parsed_stripped.get("prompt_cache_key").is_none());
     }
 }

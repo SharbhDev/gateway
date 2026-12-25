@@ -113,6 +113,7 @@ fn is_unsafe_text(value: &str) -> bool {
                         | '\u{200B}'..='\u{200F}'
                         | '\u{2028}'..='\u{202E}'
                         | '\u{2060}'..='\u{206F}'
+                        | '\u{3164}'
                         | '\u{FEFF}'
                         | '\u{FFA0}'
                         | '\u{E0000}'..='\u{E007F}'
@@ -150,6 +151,10 @@ pub fn encode_route_attestation_header(
     att: &SignedRouteAttestation,
 ) -> Result<String, AttestationError> {
     validate_payload(&att.key_id, &att.payload)?;
+    let sig_bytes = decode_base64_bounded(&att.signature_b64, 64)?;
+    if sig_bytes.len() != 64 || sig_bytes.iter().all(|&b| b == 0) {
+        return Err(AttestationError::SignatureInvalid);
+    }
     let json = serde_json::to_vec(att).map_err(|e| AttestationError::InvalidEncoding {
         detail: e.to_string(),
     })?;
@@ -414,5 +419,29 @@ mod tests {
         keys.insert("weak".to_owned(), weak_pk_hex.to_owned());
         let res = verify_route_attestation_header(&header, &keys, &BTreeSet::new(), Some("req-1"));
         assert_eq!(res, Err(AttestationError::SignatureInvalid));
+    }
+
+    #[test]
+    fn encode_rejects_malformed_short_all_zero_signature_and_hangul_filler() {
+        let mut bad_payload = sample_payload();
+        bad_payload.request_id = "req\u{3164}1".to_owned();
+        let sk = SigningKey::from_bytes(&[11u8; 32]);
+        assert!(matches!(
+            sign_route_attestation(&bad_payload, "k1", &sk),
+            Err(AttestationError::UnsafeField { field }) if field == "request_id"
+        ));
+
+        for bad_sig in [
+            "not-base64!!!".to_owned(),
+            encode_base64(&[1u8; 32]),
+            encode_base64(&[0u8; 64]),
+        ] {
+            let forged = SignedRouteAttestation {
+                key_id: "k1".to_owned(),
+                payload: sample_payload(),
+                signature_b64: bad_sig,
+            };
+            assert!(encode_route_attestation_header(&forged).is_err());
+        }
     }
 }
