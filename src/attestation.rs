@@ -97,13 +97,25 @@ pub enum AttestationError {
 }
 
 fn is_unsafe_text(value: &str) -> bool {
-    value.is_empty()
+    value.trim().is_empty()
+        || value.trim() != value
         || value.chars().any(|c| {
             c == '\0'
                 || c.is_control()
                 || matches!(
                     c,
-                    '\u{061C}' | '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}'
+                    '\u{00AD}'
+                        | '\u{034F}'
+                        | '\u{061C}'
+                        | '\u{115F}'..='\u{1160}'
+                        | '\u{17B4}'..='\u{17B5}'
+                        | '\u{180E}'
+                        | '\u{200B}'..='\u{200F}'
+                        | '\u{2028}'..='\u{202E}'
+                        | '\u{2060}'..='\u{206F}'
+                        | '\u{FEFF}'
+                        | '\u{FFA0}'
+                        | '\u{E0000}'..='\u{E007F}'
                 )
         })
 }
@@ -137,6 +149,7 @@ pub fn sign_route_attestation(
 pub fn encode_route_attestation_header(
     att: &SignedRouteAttestation,
 ) -> Result<String, AttestationError> {
+    validate_payload(&att.key_id, &att.payload)?;
     let json = serde_json::to_vec(att).map_err(|e| AttestationError::InvalidEncoding {
         detail: e.to_string(),
     })?;
@@ -181,6 +194,9 @@ pub fn verify_route_attestation_header(
     };
     let pk_bytes = decode_hex_32(pk_hex)?;
     let vk = VerifyingKey::from_bytes(&pk_bytes).map_err(|_| AttestationError::SignatureInvalid)?;
+    if vk.is_weak() {
+        return Err(AttestationError::SignatureInvalid);
+    }
     let sig_bytes = decode_base64_bounded(&att.signature_b64, 64)?;
     let sig_arr: [u8; 64] = sig_bytes
         .try_into()
@@ -340,5 +356,63 @@ fn hex_nibble(ch: u8) -> Result<u8, AttestationError> {
         _ => Err(AttestationError::InvalidEncoding {
             detail: "expected lowercase hex digit".to_owned(),
         }),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_payload() -> RouteAttestationPayload {
+        RouteAttestationPayload {
+            request_id: "req-1".to_owned(),
+            upstream_provider: "together".to_owned(),
+            model_id: "deepseek-v3".to_owned(),
+            zdr_contract_id: "dpa-2026".to_owned(),
+            cache_hit_tokens: 10,
+            cost_micros: 25,
+        }
+    }
+
+    #[test]
+    fn rejects_invisible_format_tag_and_padded_fields() {
+        let sk = SigningKey::from_bytes(&[7u8; 32]);
+        for bad in ["req\u{200B}1", "req\u{E0041}1", " req-1", "req-1 ", "   "] {
+            let mut payload = sample_payload();
+            payload.request_id = bad.to_owned();
+            assert!(matches!(
+                sign_route_attestation(&payload, "k1", &sk),
+                Err(AttestationError::UnsafeField { field }) if field == "request_id"
+            ));
+            let forged = SignedRouteAttestation {
+                key_id: "k1".to_owned(),
+                payload,
+                signature_b64: encode_base64(&[0u8; 64]),
+            };
+            assert!(matches!(
+                encode_route_attestation_header(&forged),
+                Err(AttestationError::UnsafeField { field }) if field == "request_id"
+            ));
+        }
+    }
+
+    #[test]
+    fn rejects_weak_ed25519_verifying_key() {
+        let sk = SigningKey::from_bytes(&[9u8; 32]);
+        let payload = sample_payload();
+        let att = match sign_route_attestation(&payload, "weak", &sk) {
+            Ok(a) => a,
+            Err(e) => panic!("sign failed: {e}"),
+        };
+        let header = match encode_route_attestation_header(&att) {
+            Ok(h) => h,
+            Err(e) => panic!("encode failed: {e}"),
+        };
+        // Compressed Edwards identity point (order 1, weak key).
+        let weak_pk_hex = "0100000000000000000000000000000000000000000000000000000000000000";
+        let mut keys = BTreeMap::new();
+        keys.insert("weak".to_owned(), weak_pk_hex.to_owned());
+        let res = verify_route_attestation_header(&header, &keys, &BTreeSet::new(), Some("req-1"));
+        assert_eq!(res, Err(AttestationError::SignatureInvalid));
     }
 }
