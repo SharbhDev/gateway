@@ -232,17 +232,19 @@ impl HostHealthRegistry {
     }
 
     /// Returns `true` when `provider` is canary-quarantined or in passive cooldown at `now_secs`.
+    /// Fails closed (returns `true`) if either quarantine lock is poisoned.
     pub fn is_quarantined_at(&self, provider: &str, now_secs: i64) -> bool {
-        let canary_q = self
-            .quarantined
-            .lock()
-            .is_ok_and(|set| set.contains(provider));
+        let canary_q = match self.quarantined.lock() {
+            Ok(set) => set.contains(provider),
+            Err(_) => return true,
+        };
         if canary_q {
             return true;
         }
-        self.passive_quarantined_until
-            .lock()
-            .is_ok_and(|map| map.get(provider).is_some_and(|&until| until > now_secs))
+        match self.passive_quarantined_until.lock() {
+            Ok(map) => map.get(provider).is_some_and(|&until| until > now_secs),
+            Err(_) => true,
+        }
     }
 
     /// Returns `true` when `provider` is currently quarantined.
@@ -256,5 +258,31 @@ impl HostHealthRegistry {
             .lock()
             .ok()
             .and_then(|map| map.get(provider).cloned())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn poisoned_quarantine_lock_fails_closed() {
+        let reg = HostHealthRegistry::new();
+        let q = Arc::clone(&reg.quarantined);
+        let _ = std::thread::spawn(move || {
+            let _guard = q.lock();
+            panic!("intentional poison");
+        })
+        .join();
+        assert!(reg.is_quarantined_at("together", 1_000));
+
+        let reg2 = HostHealthRegistry::new();
+        let p = Arc::clone(&reg2.passive_quarantined_until);
+        let _ = std::thread::spawn(move || {
+            let _guard = p.lock();
+            panic!("intentional poison");
+        })
+        .join();
+        assert!(reg2.is_quarantined_at("together", 1_000));
     }
 }
