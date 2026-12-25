@@ -76,13 +76,22 @@ impl UpstreamConnPool {
 
     fn take(&self, key: &UpstreamOriginKey) -> Option<UpstreamSender> {
         let mut map = self.idle.lock().ok()?;
-        let queue = map.get_mut(key)?;
-        while let Some(entry) = queue.pop_back() {
-            if entry.last_used.elapsed() < IDLE_CONN_TTL && !entry.sender.is_closed() {
-                return Some(entry.sender);
+        let mut picked = None;
+        let remove_key = if let Some(queue) = map.get_mut(key) {
+            while let Some(entry) = queue.pop_back() {
+                if entry.last_used.elapsed() < IDLE_CONN_TTL && !entry.sender.is_closed() {
+                    picked = Some(entry.sender);
+                    break;
+                }
             }
+            queue.is_empty()
+        } else {
+            false
+        };
+        if remove_key {
+            map.remove(key);
         }
-        None
+        picked
     }
 
     fn put(&self, key: UpstreamOriginKey, sender: UpstreamSender) {
@@ -93,7 +102,13 @@ impl UpstreamConnPool {
             return;
         };
         if !map.contains_key(&key) && map.len() >= MAX_POOLED_ORIGINS {
-            return;
+            map.retain(|_, queue| {
+                queue.retain(|e| e.last_used.elapsed() < IDLE_CONN_TTL && !e.sender.is_closed());
+                !queue.is_empty()
+            });
+            if map.len() >= MAX_POOLED_ORIGINS {
+                return;
+            }
         }
         let queue = map.entry(key).or_default();
         queue.retain(|e| e.last_used.elapsed() < IDLE_CONN_TTL && !e.sender.is_closed());
@@ -572,10 +587,20 @@ fn build_rustls_config() -> Result<Arc<rustls::ClientConfig>, String> {
     Ok(Arc::new(cfg))
 }
 
+fn parse_strict_port(raw: &str) -> Result<u16, String> {
+    if raw.is_empty() || raw.starts_with('0') || !raw.bytes().all(|b| b.is_ascii_digit()) {
+        return Err("invalid upstream port".to_owned());
+    }
+    raw.parse::<u16>()
+        .ok()
+        .filter(|&p| p > 0)
+        .ok_or_else(|| "invalid upstream port".to_owned())
+}
+
 fn parse_upstream_url(raw: &str) -> Result<(bool, String, u16, String), String> {
     if raw
         .bytes()
-        .any(|b| b <= 0x20 || b == 0x7f || b == b'\\' || b == b'?' || b == b'#')
+        .any(|b| b <= 0x20 || b >= 0x7f || b == b'\\' || b == b'?' || b == b'#')
     {
         return Err("upstream URL contains disallowed characters".to_owned());
     }
@@ -599,22 +624,20 @@ fn parse_upstream_url(raw: &str) -> Result<(bool, String, u16, String), String> 
             .find(']')
             .ok_or_else(|| "invalid IPv6 upstream host".to_owned())?;
         let h = &authority[1..end];
-        if h.is_empty() {
-            return Err("upstream host must not be empty".to_owned());
+        if h.is_empty() || h.parse::<std::net::Ipv6Addr>().is_err() {
+            return Err("invalid IPv6 upstream host".to_owned());
         }
         let rest = &authority[end + 1..];
         let p = if rest.is_empty() {
             if is_tls { 443 } else { 80 }
         } else if let Some(port_str) = rest.strip_prefix(':') {
-            port_str
-                .parse()
-                .map_err(|_| "invalid upstream port".to_owned())?
+            parse_strict_port(port_str)?
         } else {
             return Err("invalid upstream authority".to_owned());
         };
         (h.to_owned(), p)
     } else if let Some((h, p)) = authority.rsplit_once(':') {
-        let parsed: u16 = p.parse().map_err(|_| "invalid upstream port".to_owned())?;
+        let parsed = parse_strict_port(p)?;
         (h.to_owned(), parsed)
     } else {
         (authority.to_owned(), if is_tls { 443 } else { 80 })
@@ -669,19 +692,7 @@ fn inject_prompt_cache_key(body: &[u8], cache_key: &str) -> (Bytes, String, u64,
 }
 
 fn is_safe_request_id(raw: &str) -> bool {
-    !raw.is_empty()
-        && raw.len() <= 128
-        && !raw.chars().any(|c| {
-            c.is_control()
-                || matches!(
-                    c,
-                    '\u{061C}'
-                        | '\u{200E}'
-                        | '\u{200F}'
-                        | '\u{202A}'..='\u{202E}'
-                        | '\u{2066}'..='\u{2069}'
-                )
-        })
+    !raw.is_empty() && raw.len() <= 128 && raw.bytes().all(|b| (0x21..=0x7e).contains(&b))
 }
 
 fn rewrite_json_model_field(body: &Bytes, mapped_model: &str) -> Bytes {
@@ -737,11 +748,17 @@ fn prepare_embeddings_body(body: Bytes) -> (Bytes, String, u64, u64) {
 }
 
 /// Returns `true` when `ip` is permitted for outbound upstream dialing (blocks IMDS, link-local,
-/// unspecified, multicast, broadcast, and IPv4-mapped equivalents).
+/// unspecified, `0.0.0.0/8`, reserved `240.0.0.0/4`, multicast, broadcast, and IPv4-mapped equivalents).
 pub fn is_allowed_upstream_ip(ip: IpAddr) -> bool {
     match ip {
         IpAddr::V4(v4) => {
-            !(v4.is_link_local() || v4.is_unspecified() || v4.is_multicast() || v4.is_broadcast())
+            let first = v4.octets()[0];
+            !(v4.is_link_local()
+                || v4.is_unspecified()
+                || v4.is_multicast()
+                || v4.is_broadcast()
+                || first == 0
+                || first >= 240)
         }
         IpAddr::V6(v6) => {
             if let Some(v4) = v6.to_ipv4_mapped() {
@@ -2131,9 +2148,13 @@ where
 
 #[cfg(test)]
 mod hardening_tests {
-    use super::{collect_bounded_body, is_safe_upstream_url, parse_upstream_url};
+    use super::{
+        collect_bounded_body, is_allowed_upstream_ip, is_safe_request_id, is_safe_upstream_url,
+        parse_upstream_url,
+    };
     use bytes::Bytes;
     use http_body_util::Full;
+    use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
     #[test]
     fn parse_upstream_url_rejects_userinfo_query_fragment_control_and_zero_port() {
@@ -2148,12 +2169,35 @@ mod hardening_tests {
             "https://api.example.com\\evil",
             "http://127.0.0.1:0",
             "http://[::1]:0/v1",
+            "https://api.example.com:+443/v1",
+            "https://api.example.com:0443/v1",
+            "http://[::1]:+8080/v1",
+            "http://[not-ipv6]:8080/v1",
+            "https://api.example.com/v1\u{200B}",
         ] {
             assert!(parse_upstream_url(bad).is_err(), "expected reject: {bad}");
             assert!(!is_safe_upstream_url(bad), "expected unsafe: {bad}");
         }
         assert!(parse_upstream_url("https://api.example.com/v1").is_ok());
         assert!(parse_upstream_url("http://[::1]:8080/v1").is_ok());
+    }
+
+    #[test]
+    fn safe_request_id_and_upstream_ip_guards_reject_unsafe_inputs() {
+        assert!(is_safe_request_id("req_01-abc.9"));
+        for bad in ["", " ", " req", "req ", "req id", "req\u{200B}1", "req\n1"] {
+            assert!(!is_safe_request_id(bad), "expected reject: {bad:?}");
+        }
+        assert!(is_allowed_upstream_ip(IpAddr::V4(Ipv4Addr::LOCALHOST)));
+        assert!(!is_allowed_upstream_ip(IpAddr::V4(Ipv4Addr::new(
+            0, 1, 2, 3
+        ))));
+        assert!(!is_allowed_upstream_ip(IpAddr::V4(Ipv4Addr::new(
+            240, 0, 0, 1
+        ))));
+        assert!(!is_allowed_upstream_ip(IpAddr::V6(Ipv6Addr::new(
+            0, 0, 0, 0, 0, 0xffff, 0xf000, 1
+        ))));
     }
 
     #[tokio::test]
