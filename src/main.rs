@@ -28,20 +28,55 @@ fn print_help() {
     println!("  srx-gateway tenant-keygen --out <path> [--force]");
 }
 
+fn is_valid_cli_path(raw: &str) -> bool {
+    !raw.is_empty() && !raw.chars().any(char::is_control)
+}
+
 fn parse_config_arg(args: &mut impl Iterator<Item = String>) -> Result<PathBuf, String> {
     let mut config_path: Option<PathBuf> = None;
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--config" => {
+                if config_path.is_some() {
+                    return Err("duplicate --config argument".to_owned());
+                }
                 let raw = args
                     .next()
                     .ok_or_else(|| "--config requires a path".to_owned())?;
+                if !is_valid_cli_path(&raw) {
+                    return Err("--config path must be non-empty without control chars".to_owned());
+                }
                 config_path = Some(PathBuf::from(raw));
             }
             other => return Err(format!("unknown argument '{other}'")),
         }
     }
     config_path.ok_or_else(|| "--config is required".to_owned())
+}
+
+fn parse_out_args(args: &mut impl Iterator<Item = String>) -> Result<(PathBuf, bool), String> {
+    let mut out_path: Option<PathBuf> = None;
+    let mut force = false;
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "--out" => {
+                if out_path.is_some() {
+                    return Err("duplicate --out argument".to_owned());
+                }
+                let raw = args
+                    .next()
+                    .ok_or_else(|| "--out requires a path".to_owned())?;
+                if !is_valid_cli_path(&raw) {
+                    return Err("--out path must be non-empty without control chars".to_owned());
+                }
+                out_path = Some(PathBuf::from(raw));
+            }
+            "--force" => force = true,
+            other => return Err(format!("unknown argument '{other}'")),
+        }
+    }
+    let out = out_path.ok_or_else(|| "--out is required".to_owned())?;
+    Ok((out, force))
 }
 
 async fn shutdown_signal() {
@@ -69,6 +104,10 @@ async fn main() -> ExitCode {
     };
     match cmd.as_str() {
         "--help" | "-h" => {
+            if let Some(other) = args.next() {
+                eprintln!("error: unknown argument '{other}'");
+                return ExitCode::FAILURE;
+            }
             print_help();
             ExitCode::SUCCESS
         }
@@ -245,27 +284,12 @@ async fn main() -> ExitCode {
             }
         }
         "keygen" => {
-            let mut out_path: Option<PathBuf> = None;
-            let mut force = false;
-            while let Some(arg) = args.next() {
-                match arg.as_str() {
-                    "--out" => {
-                        let Some(raw) = args.next() else {
-                            eprintln!("error: --out requires a path");
-                            return ExitCode::FAILURE;
-                        };
-                        out_path = Some(PathBuf::from(raw));
-                    }
-                    "--force" => force = true,
-                    other => {
-                        eprintln!("error: unknown argument '{other}'");
-                        return ExitCode::FAILURE;
-                    }
+            let (out, force) = match parse_out_args(&mut args) {
+                Ok(pair) => pair,
+                Err(e) => {
+                    eprintln!("error: {e}");
+                    return ExitCode::FAILURE;
                 }
-            }
-            let Some(out) = out_path else {
-                eprintln!("error: --out is required");
-                return ExitCode::FAILURE;
             };
             match generate_signing_key_file(&out, force) {
                 Ok(pubkey) => {
@@ -279,27 +303,12 @@ async fn main() -> ExitCode {
             }
         }
         "tenant-keygen" => {
-            let mut out_path: Option<PathBuf> = None;
-            let mut force = false;
-            while let Some(arg) = args.next() {
-                match arg.as_str() {
-                    "--out" => {
-                        let Some(raw) = args.next() else {
-                            eprintln!("error: --out requires a path");
-                            return ExitCode::FAILURE;
-                        };
-                        out_path = Some(PathBuf::from(raw));
-                    }
-                    "--force" => force = true,
-                    other => {
-                        eprintln!("error: unknown argument '{other}'");
-                        return ExitCode::FAILURE;
-                    }
+            let (out, force) = match parse_out_args(&mut args) {
+                Ok(pair) => pair,
+                Err(e) => {
+                    eprintln!("error: {e}");
+                    return ExitCode::FAILURE;
                 }
-            }
-            let Some(out) = out_path else {
-                eprintln!("error: --out is required");
-                return ExitCode::FAILURE;
             };
             match generate_tenant_token_file(&out, force) {
                 Ok(key_sha256) => {
@@ -319,5 +328,46 @@ async fn main() -> ExitCode {
             eprintln!("error: unknown command '{other}'");
             ExitCode::FAILURE
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn to_iter(items: &[&str]) -> impl Iterator<Item = String> {
+        items
+            .iter()
+            .map(|s| (*s).to_owned())
+            .collect::<Vec<_>>()
+            .into_iter()
+    }
+
+    #[test]
+    fn parse_config_arg_rejects_duplicate_empty_and_control_paths() {
+        assert_eq!(
+            parse_config_arg(&mut to_iter(&["--config", "gw.toml"])),
+            Ok(PathBuf::from("gw.toml"))
+        );
+        assert!(
+            parse_config_arg(&mut to_iter(&["--config", "a.toml", "--config", "b.toml"])).is_err()
+        );
+        assert!(parse_config_arg(&mut to_iter(&["--config", ""])).is_err());
+        assert!(parse_config_arg(&mut to_iter(&["--config", "a\nb.toml"])).is_err());
+        assert!(parse_config_arg(&mut to_iter(&["--config"])).is_err());
+        assert!(parse_config_arg(&mut to_iter(&[])).is_err());
+    }
+
+    #[test]
+    fn parse_out_args_rejects_duplicate_empty_and_control_paths() {
+        assert_eq!(
+            parse_out_args(&mut to_iter(&["--out", "k.hex", "--force"])),
+            Ok((PathBuf::from("k.hex"), true))
+        );
+        assert!(parse_out_args(&mut to_iter(&["--out", "a.hex", "--out", "b.hex"])).is_err());
+        assert!(parse_out_args(&mut to_iter(&["--out", ""])).is_err());
+        assert!(parse_out_args(&mut to_iter(&["--out", "a\0b.hex"])).is_err());
+        assert!(parse_out_args(&mut to_iter(&["--out"])).is_err());
+        assert!(parse_out_args(&mut to_iter(&["--force"])).is_err());
     }
 }
