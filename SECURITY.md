@@ -36,3 +36,8 @@ Reports on these boundaries receive top priority:
 * `X-Srx-Route-Attestation` RFC 8785 JCS canonicalization and Ed25519 signing keys.
 * `pack` concurrent-stream limits, bulk fanout denial, and `amber` backpressure state transitions.
 * Clean-room `rustls` and `ring` boundary and supply-chain compliance with `deny.toml`.
+
+## Commit Signing and Provenance
+
+* **Maintainer SSH signing key fingerprints:** `SHA256:WwQ2rJYJd1x9u6KG1Fe/2yxGG1XXIxbY4cH+xewWaSQ` and `SHA256:WJJJhe2BpwfB08UfMJWYwkeg7WxATwK17Uess1e0F8A` (`.srx/allowed_signers`, ED25519).
+* **Org CI file-signing key fingerprint:** `SHA256:vvuveqj20Vy/qoFvVnAXWcQRAJhBMaN4GwdG2GHWD3k` (`.srx/allowed_signers`, ED25519, `file` namespace only).
