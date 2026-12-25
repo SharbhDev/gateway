@@ -87,28 +87,53 @@ fn is_valid_sha256_hex(raw: &str) -> bool {
 /// Extracts assistant text from OpenAI Chat Completions or Responses API JSON payloads.
 pub fn extract_assistant_content(body: &[u8]) -> Option<String> {
     let val: serde_json::Value = serde_json::from_slice(body).ok()?;
-    if let Some(s) = val
+    if let Some(content) = val
         .get("choices")
         .and_then(|c| c.get(0))
         .and_then(|c0| c0.get("message"))
         .and_then(|m| m.get("content"))
-        .and_then(|c| c.as_str())
     {
-        return Some(s.to_owned());
-    }
-    if let Some(s) = val.get("output_text").and_then(|t| t.as_str()) {
-        return Some(s.to_owned());
-    }
-    for item in val.get("output").and_then(|o| o.as_array())? {
-        if let Some(parts) = item.get("content").and_then(|c| c.as_array()) {
+        if let Some(s) = content.as_str() {
+            return Some(s.to_owned());
+        }
+        if let Some(parts) = content.as_array() {
             for part in parts {
-                if let Some(text) = part.get("text").and_then(|t| t.as_str()) {
+                if part.get("type").and_then(|t| t.as_str()) == Some("text")
+                    && let Some(text) = part.get("text").and_then(|t| t.as_str())
+                {
                     return Some(text.to_owned());
                 }
             }
         }
     }
-    None
+    if let Some(s) = val.get("output_text").and_then(|t| t.as_str()) {
+        return Some(s.to_owned());
+    }
+    let output = val.get("output").and_then(|o| o.as_array())?;
+    let mut fallback_text: Option<String> = None;
+    for item in output {
+        let item_type = item.get("type").and_then(|t| t.as_str());
+        if item_type == Some("reasoning") {
+            continue;
+        }
+        if let Some(parts) = item.get("content").and_then(|c| c.as_array()) {
+            for part in parts {
+                let part_type = part.get("type").and_then(|t| t.as_str());
+                if part_type == Some("reasoning_text") {
+                    continue;
+                }
+                if let Some(text) = part.get("text").and_then(|t| t.as_str()) {
+                    if part_type == Some("output_text") {
+                        return Some(text.to_owned());
+                    }
+                    if fallback_text.is_none() {
+                        fallback_text = Some(text.to_owned());
+                    }
+                }
+            }
+        }
+    }
+    fallback_text
 }
 
 /// Evaluates raw temperature-0 canary output for JSON integrity and silent quantization drift.
@@ -165,16 +190,25 @@ impl HostHealthRegistry {
     /// Updates host health from a canary probe record; non-healthy verdicts quarantine the host.
     /// Strictly older out-of-order probes are ignored so stale results cannot clear quarantine.
     pub fn record_probe(&self, record: &CanaryProbeRecord) {
+        if record.upstream_provider.trim().is_empty() {
+            return;
+        }
         if let Ok(mut set) = self.quarantined.lock() {
-            if let Ok(mut map) = self.last_records.lock() {
-                if map
-                    .get(&record.upstream_provider)
-                    .is_some_and(|prev| prev.checked_utc_secs > record.checked_utc_secs)
-                {
-                    return;
+            let Ok(mut map) = self.last_records.lock() else {
+                // Fail closed when last_records is poisoned: quarantine non-healthy probes,
+                // never clear an active quarantine without verifying probe recency.
+                if record.verdict != CanaryProbeVerdict::Healthy {
+                    set.insert(record.upstream_provider.clone());
                 }
-                map.insert(record.upstream_provider.clone(), record.clone());
+                return;
+            };
+            if map
+                .get(&record.upstream_provider)
+                .is_some_and(|prev| prev.checked_utc_secs > record.checked_utc_secs)
+            {
+                return;
             }
+            map.insert(record.upstream_provider.clone(), record.clone());
             match record.verdict {
                 CanaryProbeVerdict::Healthy => {
                     set.remove(&record.upstream_provider);
@@ -371,5 +405,54 @@ mod tests {
         // Skewed earlier timestamp with shorter cooldown must keep 1120 deadline.
         assert!(!reg.record_connect_failure_at("fireworks", 1_010, 30));
         assert!(reg.is_quarantined_at("fireworks", 1_119));
+    }
+
+    #[test]
+    fn extract_assistant_content_ignores_reasoning_text_and_supports_multipart_chat() {
+        let reasoning_first = br#"{"output":[{"type":"reasoning","content":[{"type":"reasoning_text","text":"let me think"}]},{"type":"message","content":[{"type":"output_text","text":"{\"ok\":true}"}]}]}"#;
+        assert_eq!(
+            extract_assistant_content(reasoning_first).as_deref(),
+            Some("{\"ok\":true}")
+        );
+
+        let multipart_chat =
+            br#"{"choices":[{"message":{"content":[{"type":"text","text":"{\"sum\":4}"}]}}]}"#;
+        assert_eq!(
+            extract_assistant_content(multipart_chat).as_deref(),
+            Some("{\"sum\":4}")
+        );
+    }
+
+    #[test]
+    fn poisoned_last_records_lock_cannot_clear_quarantine_on_healthy_probe() {
+        let reg = HostHealthRegistry::new();
+        reg.record_probe(&CanaryProbeRecord {
+            upstream_provider: "together".to_owned(),
+            model_id: "m".to_owned(),
+            probe_id: "bad".to_owned(),
+            verdict: CanaryProbeVerdict::QuantizationDegraded,
+            expected_sha256: "a".repeat(64),
+            actual_sha256: "b".repeat(64),
+            checked_utc_secs: 2_000,
+        });
+        assert!(reg.is_quarantined_at("together", 2_000));
+
+        let lr = Arc::clone(&reg.last_records);
+        let _ = std::thread::spawn(move || {
+            let _guard = lr.lock();
+            panic!("poison last_records");
+        })
+        .join();
+
+        reg.record_probe(&CanaryProbeRecord {
+            upstream_provider: "together".to_owned(),
+            model_id: "m".to_owned(),
+            probe_id: "stale-or-new".to_owned(),
+            verdict: CanaryProbeVerdict::Healthy,
+            expected_sha256: "a".repeat(64),
+            actual_sha256: "a".repeat(64),
+            checked_utc_secs: 2_001,
+        });
+        assert!(reg.is_quarantined_at("together", 2_001));
     }
 }
