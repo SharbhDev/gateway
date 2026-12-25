@@ -184,6 +184,22 @@ pub struct TenantFileEntry {
     pub allowed_models: Vec<String>,
 }
 
+fn is_safe_config_identifier(s: &str) -> bool {
+    !s.is_empty()
+        && s.trim() == s
+        && !s.chars().any(|c| {
+            c.is_control()
+                || matches!(
+                    c,
+                    '\u{061C}'
+                        | '\u{200B}'..='\u{200F}'
+                        | '\u{202A}'..='\u{202E}'
+                        | '\u{2060}'..='\u{2069}'
+                        | '\u{FEFF}'
+                )
+        })
+}
+
 fn check_no_symlink(path: &Path) -> Result<fs::Metadata, GatewayConfigError> {
     let meta = fs::symlink_metadata(path).map_err(|e| GatewayConfigError::Io {
         path: path.display().to_string(),
@@ -262,6 +278,11 @@ where
             });
         }
     };
+    if *seed_bytes == [0u8; 32] {
+        return Err(GatewayConfigError::InvalidHexSeed {
+            field: "signing_key",
+        });
+    }
     Ok(SigningKey::from_bytes(&seed_bytes))
 }
 
@@ -419,12 +440,22 @@ where
             detail: e.to_string(),
         })?;
 
-    if file_cfg.signing_key_id.trim().is_empty() {
+    if !is_safe_config_identifier(&file_cfg.signing_key_id) {
         return Err(GatewayConfigError::InvalidConfig {
-            detail: "signing_key_id must not be empty".to_owned(),
+            detail:
+                "signing_key_id must be non-empty, trimmed, and free of control/invisible chars"
+                    .to_owned(),
         });
     }
-    if !is_safe_upstream_url(file_cfg.upstream_base_url.trim()) {
+    if !is_safe_config_identifier(&file_cfg.upstream_provider) {
+        return Err(GatewayConfigError::InvalidConfig {
+            detail:
+                "upstream_provider must be non-empty, trimmed, and free of control/invisible chars"
+                    .to_owned(),
+        });
+    }
+    let upstream_base_url = file_cfg.upstream_base_url.trim().to_owned();
+    if !is_safe_upstream_url(&upstream_base_url) {
         return Err(GatewayConfigError::InvalidConfig {
             detail: format!(
                 "upstream_base_url for '{}' must use https:// or loopback http://",
@@ -468,7 +499,11 @@ where
         }
     })?;
     let hmac_secret = Zeroizing::new(hmac_raw.into_bytes());
-    if hmac_secret.len() < MIN_HMAC_SECRET_BYTES {
+    if hmac_secret.len() < MIN_HMAC_SECRET_BYTES
+        || hmac_secret
+            .iter()
+            .all(|&b| b == 0 || b.is_ascii_whitespace())
+    {
         return Err(GatewayConfigError::EmptySecret {
             field: file_cfg.hmac_secret_env.clone(),
             min_bytes: MIN_HMAC_SECRET_BYTES,
@@ -482,13 +517,19 @@ where
                 name: env_name.clone(),
             }
         })?);
-        if val.trim().is_empty() {
+        let trimmed = val.trim();
+        if trimmed.is_empty() {
             return Err(GatewayConfigError::EmptySecret {
                 field: env_name.clone(),
                 min_bytes: 1,
             });
         }
-        key_shards.insert(*tier, val.trim().to_owned());
+        if trimmed.chars().any(char::is_control) {
+            return Err(GatewayConfigError::InvalidConfig {
+                detail: format!("upstream shard secret '{env_name}' contains control characters"),
+            });
+        }
+        key_shards.insert(*tier, trimmed.to_owned());
     }
 
     let mut tenants = TenantRegistry::new();
@@ -528,11 +569,21 @@ where
         None
     };
     let mut seen_ids = BTreeSet::new();
+    let mut seen_key_hashes: BTreeSet<[u8; 32]> = BTreeSet::new();
     for entry in &file_cfg.tenants {
-        if entry.tenant_id.trim().is_empty() {
+        if !is_safe_config_identifier(&entry.tenant_id) {
             return Err(GatewayConfigError::InvalidTenantToken {
                 tenant_id: entry.tenant_id.clone(),
-                detail: "tenant_id must not be empty".to_owned(),
+                detail: "tenant_id must be non-empty, trimmed, and free of control/invisible chars"
+                    .to_owned(),
+            });
+        }
+        if !is_safe_config_identifier(&entry.zdr_contract_id) {
+            return Err(GatewayConfigError::InvalidConfig {
+                detail: format!(
+                    "tenant '{}' zdr_contract_id must be non-empty, trimmed, and free of control/invisible chars",
+                    entry.tenant_id
+                ),
             });
         }
         if !seen_ids.insert(entry.tenant_id.as_str()) {
@@ -545,9 +596,31 @@ where
                 tier: entry.risk_tier,
             });
         }
+        if entry.max_rpm == Some(0) {
+            return Err(GatewayConfigError::InvalidConfig {
+                detail: format!("tenant '{}' max_rpm must be >= 1", entry.tenant_id),
+            });
+        }
+        if entry.max_tpm == Some(0) {
+            return Err(GatewayConfigError::InvalidConfig {
+                detail: format!("tenant '{}' max_tpm must be >= 1", entry.tenant_id),
+            });
+        }
         match (entry.key_sha256.as_deref(), entry.token_env.as_deref()) {
             (Some(hex_digest), None) => {
                 let digest = decode_hex_32(hex_digest, "key_sha256")?;
+                if digest == [0u8; 32] {
+                    return Err(GatewayConfigError::InvalidTenantToken {
+                        tenant_id: entry.tenant_id.clone(),
+                        detail: "key_sha256 must not be all-zero".to_owned(),
+                    });
+                }
+                if !seen_key_hashes.insert(digest) {
+                    return Err(GatewayConfigError::InvalidTenantToken {
+                        tenant_id: entry.tenant_id.clone(),
+                        detail: "duplicate tenant credential hash".to_owned(),
+                    });
+                }
                 tenants.register_key_sha256(
                     &entry.tenant_id,
                     digest,
@@ -563,10 +636,20 @@ where
                     }
                 })?);
                 let trimmed = token.trim();
-                if !trimmed.starts_with("srx_gw_") || trimmed.len() < 12 {
+                if !trimmed.starts_with("srx_gw_")
+                    || trimmed.len() < 12
+                    || trimmed.chars().any(char::is_control)
+                {
                     return Err(GatewayConfigError::InvalidTenantToken {
                         tenant_id: entry.tenant_id.clone(),
-                        detail: "token must start with 'srx_gw_' and be >= 12 bytes".to_owned(),
+                        detail: "token must start with 'srx_gw_', be >= 12 bytes, and contain no control chars".to_owned(),
+                    });
+                }
+                let digest: [u8; 32] = Sha256::digest(trimmed.as_bytes()).into();
+                if !seen_key_hashes.insert(digest) {
+                    return Err(GatewayConfigError::InvalidTenantToken {
+                        tenant_id: entry.tenant_id.clone(),
+                        detail: "duplicate tenant credential hash".to_owned(),
                     });
                 }
                 tenants.register_key(
@@ -584,17 +667,7 @@ where
                 });
             }
         }
-        if entry.max_rpm == Some(0) {
-            return Err(GatewayConfigError::InvalidConfig {
-                detail: format!("tenant '{}' max_rpm must be >= 1", entry.tenant_id),
-            });
-        }
         tenants.set_tenant_max_rpm(&entry.tenant_id, entry.max_rpm);
-        if entry.max_tpm == Some(0) {
-            return Err(GatewayConfigError::InvalidConfig {
-                detail: format!("tenant '{}' max_tpm must be >= 1", entry.tenant_id),
-            });
-        }
         tenants.set_tenant_max_tpm(&entry.tenant_id, entry.max_tpm);
         let mut allowed_models = Vec::with_capacity(entry.allowed_models.len());
         for raw_model in &entry.allowed_models {
@@ -650,9 +723,9 @@ where
     for entry in &file_cfg.fallback_upstreams {
         let prov = entry.provider.trim();
         let url = entry.base_url.trim();
-        if prov.is_empty() || url.is_empty() {
+        if !is_safe_config_identifier(prov) || url.is_empty() {
             return Err(GatewayConfigError::InvalidConfig {
-                detail: "fallback_upstreams entries require non-empty provider and base_url"
+                detail: "fallback_upstreams entries require safe non-empty provider and base_url"
                     .to_owned(),
             });
         }
@@ -678,13 +751,21 @@ where
                         name: env_name.clone(),
                     }
                 })?);
-                if val.trim().is_empty() {
+                let trimmed = val.trim();
+                if trimmed.is_empty() {
                     return Err(GatewayConfigError::EmptySecret {
                         field: env_name.clone(),
                         min_bytes: 1,
                     });
                 }
-                shards.insert(*tier, val.trim().to_owned());
+                if trimmed.chars().any(char::is_control) {
+                    return Err(GatewayConfigError::InvalidConfig {
+                        detail: format!(
+                            "fallback upstream shard secret '{env_name}' contains control characters"
+                        ),
+                    });
+                }
+                shards.insert(*tier, trimmed.to_owned());
             }
             Some(shards)
         };
@@ -702,8 +783,8 @@ where
             model_map.insert(from_trimmed.to_owned(), to_trimmed.to_owned());
         }
         fallback_upstreams.push(UpstreamTarget {
-            provider: entry.provider.clone(),
-            base_url: entry.base_url.clone(),
+            provider: prov.to_owned(),
+            base_url: url.to_owned(),
             key_shards: fallback_shards,
             model_map,
         });
@@ -721,7 +802,7 @@ where
     }
 
     let cfg = GatewayConfig {
-        upstream_base_url: file_cfg.upstream_base_url,
+        upstream_base_url,
         upstream_provider: file_cfg.upstream_provider,
         fallback_upstreams,
         signing_key_id: file_cfg.signing_key_id,
@@ -1078,6 +1159,161 @@ mod tests {
                 Err(GatewayConfigError::SymlinkRejected { .. })
             ));
         }
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn config_loader_rejects_weak_secrets_unsafe_identifiers_and_duplicate_tenant_hashes() {
+        let stamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
+        let dir = std::env::temp_dir().join(format!(
+            "srx-gateway-cfg-harden-{}-{stamp}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        if let Err(e) = fs::create_dir_all(&dir) {
+            panic!("mkdir failed: {e}");
+        }
+        let cfg_path = dir.join("gateway.json");
+        let valid_seed = "11".repeat(32);
+        let zero_seed = "00".repeat(32);
+        let valid_hash = "aa".repeat(32);
+
+        let base_cfg = || GatewayFileConfig {
+            listen: "127.0.0.1:8080".to_owned(),
+            upstream_base_url: "  https://api.example.com  ".to_owned(),
+            upstream_provider: "together".to_owned(),
+            fallback_upstreams: vec![],
+            signing_key_id: "gw-1".to_owned(),
+            signing_key_path: None,
+            signing_key_hex_env: Some("GW_SK".to_owned()),
+            hmac_secret_env: "GW_HMAC".to_owned(),
+            in_price_per_mtok_micros: 100,
+            out_price_per_mtok_micros: 200,
+            model_prices: BTreeMap::new(),
+            pack_caps: PackCaps::default(),
+            tenants: vec![TenantFileEntry {
+                tenant_id: "t1".to_owned(),
+                key_sha256: Some(valid_hash.clone()),
+                token_env: None,
+                mode: GatewayMode::Metered,
+                risk_tier: RiskTier::Vetted,
+                zdr_contract_id: "dpa-1".to_owned(),
+                initial_credit_micros: 100,
+                max_rpm: None,
+                max_tpm: None,
+                allowed_models: vec![],
+            }],
+            upstream_shards: BTreeMap::from([(RiskTier::Vetted, "GW_SHARD".to_owned())]),
+            billing_state_path: None,
+            tls_cert_path: None,
+            tls_key_path: None,
+            canary: None,
+        };
+        let env_map = |sk: &str, hmac: &str, shard: &str| {
+            let sk = sk.to_owned();
+            let hmac = hmac.to_owned();
+            let shard = shard.to_owned();
+            move |k: &str| match k {
+                "GW_SK" => Some(sk.clone()),
+                "GW_HMAC" => Some(hmac.clone()),
+                "GW_SHARD" => Some(shard.clone()),
+                _ => None,
+            }
+        };
+        let write_cfg = |c: &GatewayFileConfig| {
+            let json = serde_json::to_vec(c).unwrap_or_else(|e| panic!("serialize: {e}"));
+            if let Err(e) = fs::write(&cfg_path, json) {
+                panic!("write cfg: {e}");
+            }
+        };
+
+        // Valid config trims upstream_base_url cleanly.
+        write_cfg(&base_cfg());
+        let (_addr, loaded, _) = load_gateway_runtime_with_env(
+            &cfg_path,
+            env_map(&valid_seed, "0123456789abcdef-secret", "sk_live_ok"),
+        )
+        .unwrap_or_else(|e| panic!("expected valid cfg: {e}"));
+        assert_eq!(loaded.upstream_base_url, "https://api.example.com");
+
+        // All-zero signing seed rejected.
+        assert!(
+            load_gateway_runtime_with_env(
+                &cfg_path,
+                env_map(&zero_seed, "0123456789abcdef-secret", "sk_live_ok"),
+            )
+            .is_err()
+        );
+
+        // All-whitespace HMAC secret rejected.
+        assert!(
+            load_gateway_runtime_with_env(
+                &cfg_path,
+                env_map(&valid_seed, "                ", "sk_live_ok"),
+            )
+            .is_err()
+        );
+
+        // Control char in upstream API shard rejected.
+        assert!(
+            load_gateway_runtime_with_env(
+                &cfg_path,
+                env_map(&valid_seed, "0123456789abcdef-secret", "sk_live\r\nbad"),
+            )
+            .is_err()
+        );
+
+        // Empty upstream_provider or unsafe signing_key_id or empty zdr_contract_id rejected.
+        let mut bad_prov = base_cfg();
+        bad_prov.upstream_provider = "together\n".to_owned();
+        write_cfg(&bad_prov);
+        assert!(
+            load_gateway_runtime_with_env(
+                &cfg_path,
+                env_map(&valid_seed, "0123456789abcdef-secret", "sk_live_ok"),
+            )
+            .is_err()
+        );
+
+        let mut bad_zdr = base_cfg();
+        bad_zdr.tenants[0].zdr_contract_id = String::new();
+        write_cfg(&bad_zdr);
+        assert!(
+            load_gateway_runtime_with_env(
+                &cfg_path,
+                env_map(&valid_seed, "0123456789abcdef-secret", "sk_live_ok"),
+            )
+            .is_err()
+        );
+
+        // All-zero key_sha256 rejected.
+        let mut zero_key = base_cfg();
+        zero_key.tenants[0].key_sha256 = Some(zero_seed.clone());
+        write_cfg(&zero_key);
+        assert!(
+            load_gateway_runtime_with_env(
+                &cfg_path,
+                env_map(&valid_seed, "0123456789abcdef-secret", "sk_live_ok"),
+            )
+            .is_err()
+        );
+
+        // Duplicate tenant key_sha256 rejected.
+        let mut dup_hash = base_cfg();
+        let mut t2 = dup_hash.tenants[0].clone();
+        t2.tenant_id = "t2".to_owned();
+        dup_hash.tenants.push(t2);
+        write_cfg(&dup_hash);
+        assert!(
+            load_gateway_runtime_with_env(
+                &cfg_path,
+                env_map(&valid_seed, "0123456789abcdef-secret", "sk_live_ok"),
+            )
+            .is_err()
+        );
 
         let _ = fs::remove_dir_all(&dir);
     }
