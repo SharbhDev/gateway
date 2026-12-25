@@ -16,15 +16,32 @@ fn is_unsafe_token_char(c: char) -> bool {
         || c.is_whitespace()
         || matches!(
             c,
-            '\u{200B}'..='\u{200F}'
-                | '\u{202A}'..='\u{202E}'
-                | '\u{2066}'..='\u{2069}'
+            '\u{00AD}'
+                | '\u{034F}'
+                | '\u{061C}'
+                | '\u{115F}'..='\u{1160}'
+                | '\u{17B4}'..='\u{17B5}'
+                | '\u{180E}'
+                | '\u{200B}'..='\u{200F}'
+                | '\u{2028}'..='\u{202E}'
+                | '\u{2060}'..='\u{206F}'
+                | '\u{3164}'
                 | '\u{FEFF}'
+                | '\u{FFA0}'
+                | '\u{E0000}'..='\u{E007F}'
         )
 }
 
 fn is_safe_non_empty_token(s: &str) -> bool {
     !s.is_empty() && !s.chars().any(is_unsafe_token_char)
+}
+
+fn is_safe_contract_id(s: &str) -> bool {
+    !s.is_empty()
+        && s.trim() == s
+        && !s
+            .chars()
+            .any(|c| c.is_control() || (is_unsafe_token_char(c) && !c.is_ascii_whitespace()))
 }
 
 /// Risk tier determining which isolated upstream API key shard serves a tenant.
@@ -93,7 +110,10 @@ impl TenantRegistry {
         risk_tier: RiskTier,
         zdr_contract_id: &str,
     ) {
-        if !is_safe_non_empty_token(tenant_id) || key_sha256 == [0u8; 32] {
+        if !is_safe_non_empty_token(tenant_id)
+            || !is_safe_contract_id(zdr_contract_id)
+            || key_sha256 == [0u8; 32]
+        {
             return;
         }
         if let Ok(mut list) = self.tenants.write() {
@@ -337,5 +357,45 @@ mod tests {
         assert_eq!(shards.key_for(RiskTier::Standard), None);
         shards.insert(RiskTier::Vetted, "   ");
         assert_eq!(shards.key_for(RiskTier::Vetted), None);
+    }
+
+    #[test]
+    fn tenant_registry_rejects_unsafe_zdr_contract_id_and_unicode_tag_or_hangul_filler_tokens() {
+        let mut reg = TenantRegistry::new();
+        for bad_zdr in [
+            "",
+            "   ",
+            " dpa-1",
+            "dpa-1\r\n",
+            "dpa\u{E0041}1",
+            "dpa\u{3164}1",
+        ] {
+            reg.register_key(
+                "tenant-bad-zdr",
+                "srx_gw_bad_zdr_secret_1",
+                GatewayMode::Metered,
+                RiskTier::Standard,
+                bad_zdr,
+            );
+        }
+        assert!(reg.authenticate("srx_gw_bad_zdr_secret_1").is_none());
+
+        reg.register_key(
+            "tenant-ok",
+            "srx_gw_valid_token_001",
+            GatewayMode::Metered,
+            RiskTier::Standard,
+            "dpa-2026-01",
+        );
+        assert!(
+            reg.authenticate("srx_gw_valid_token_001\u{E0041}")
+                .is_none()
+        );
+        assert!(reg.authenticate("srx_gw_valid_token_001\u{3164}").is_none());
+        assert_eq!(
+            reg.authenticate("srx_gw_valid_token_001")
+                .map(|t| t.tenant_id),
+            Some("tenant-ok".to_owned())
+        );
     }
 }
