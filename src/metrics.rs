@@ -36,10 +36,16 @@ pub struct GatewayMetrics {
     pub billing_snapshots_failed_total: AtomicU64,
 }
 
-fn is_bidi_override(c: char) -> bool {
+fn is_invisible_or_bidi(c: char) -> bool {
     matches!(
         c,
-        '\u{061C}' | '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}'
+        '\u{061C}'
+            | '\u{200B}'..='\u{200F}'
+            | '\u{202A}'..='\u{202E}'
+            | '\u{2060}'..='\u{2064}'
+            | '\u{2066}'..='\u{2069}'
+            | '\u{FEFF}'
+            | '\u{E0000}'..='\u{E007F}'
     )
 }
 
@@ -50,7 +56,7 @@ fn escape_label_value(raw: &str) -> String {
             '\\' => out.push_str("\\\\"),
             '"' => out.push_str("\\\""),
             '\n' => out.push_str("\\n"),
-            c if c.is_control() || is_bidi_override(c) => {}
+            c if c.is_control() || is_invisible_or_bidi(c) => {}
             c => out.push(c),
         }
     }
@@ -234,8 +240,16 @@ impl GatewayMetrics {
             "# HELP srx_gateway_upstream_quarantined Whether the upstream provider is quarantined by canary probes."
         );
         let _ = writeln!(out, "# TYPE srx_gateway_upstream_quarantined gauge");
+        let mut deduped_providers: Vec<(String, bool)> = Vec::with_capacity(providers.len());
         for &(raw_provider, is_quarantined) in providers {
             let provider = escape_label_value(raw_provider);
+            if let Some((_, q)) = deduped_providers.iter_mut().find(|(p, _)| *p == provider) {
+                *q |= is_quarantined;
+            } else {
+                deduped_providers.push((provider, is_quarantined));
+            }
+        }
+        for (provider, is_quarantined) in deduped_providers {
             let _ = writeln!(
                 out,
                 "srx_gateway_upstream_quarantined{{provider=\"{provider}\"}} {}",
@@ -274,14 +288,21 @@ impl GatewayMetrics {
             "# HELP srx_gateway_upstream_latency_ms Upstream response-head latency in milliseconds."
         );
         let _ = writeln!(out, "# TYPE srx_gateway_upstream_latency_ms histogram");
+        let mut prev_bucket = 0u64;
         for (idx, &bound) in LATENCY_BUCKET_BOUNDS_MS.iter().enumerate() {
+            let val = self.upstream_latency_buckets[idx]
+                .load(Ordering::Relaxed)
+                .max(prev_bucket);
+            prev_bucket = val;
             let _ = writeln!(
                 out,
-                "srx_gateway_upstream_latency_ms_bucket{{le=\"{bound}\"}} {}",
-                self.upstream_latency_buckets[idx].load(Ordering::Relaxed)
+                "srx_gateway_upstream_latency_ms_bucket{{le=\"{bound}\"}} {val}"
             );
         }
-        let latency_count = self.upstream_latency_ms_count.load(Ordering::Relaxed);
+        let latency_count = self
+            .upstream_latency_ms_count
+            .load(Ordering::Relaxed)
+            .max(prev_bucket);
         let _ = writeln!(
             out,
             "srx_gateway_upstream_latency_ms_bucket{{le=\"+Inf\"}} {latency_count}"
@@ -316,5 +337,47 @@ mod tests {
         assert_eq!(escape_label_value("a\\b\"c\nd"), "a\\\\b\\\"c\\nd");
         assert_eq!(escape_label_value("prov\r\nfake 1"), "prov\\nfake 1");
         assert_eq!(escape_label_value("prov\x00\x7f\u{202E}evil"), "provevil");
+        assert_eq!(
+            escape_label_value("prov\u{200B}\u{FEFF}\u{E0061}ok"),
+            "provok"
+        );
+    }
+
+    #[test]
+    fn render_prometheus_multi_dedups_providers_fail_closed_and_keeps_histogram_monotonic() {
+        let metrics = GatewayMetrics::default();
+        // Simulate a concurrent scrape observing non-monotonic relaxed counters.
+        metrics.upstream_latency_buckets[0].store(5, Ordering::Relaxed);
+        metrics.upstream_latency_buckets[1].store(3, Ordering::Relaxed);
+        metrics
+            .upstream_latency_ms_count
+            .store(4, Ordering::Relaxed);
+
+        let metered = MeteredLedger::new();
+        let pack = PackLedger::new(crate::billing::PackCaps::default());
+        let rendered = metrics.render_prometheus_multi(
+            &[
+                ("together", false),
+                ("together\u{202E}", true),
+                ("fireworks", false),
+                ("together", false),
+            ],
+            &metered,
+            &pack,
+        );
+
+        let together_lines: Vec<&str> = rendered
+            .lines()
+            .filter(|l| l.starts_with("srx_gateway_upstream_quarantined{provider=\"together\"}"))
+            .collect();
+        assert_eq!(
+            together_lines,
+            vec!["srx_gateway_upstream_quarantined{provider=\"together\"} 1"]
+        );
+        assert!(rendered.contains("srx_gateway_upstream_quarantined{provider=\"fireworks\"} 0\n"));
+        assert!(rendered.contains("srx_gateway_upstream_latency_ms_bucket{le=\"10\"} 5\n"));
+        assert!(rendered.contains("srx_gateway_upstream_latency_ms_bucket{le=\"50\"} 5\n"));
+        assert!(rendered.contains("srx_gateway_upstream_latency_ms_bucket{le=\"+Inf\"} 5\n"));
+        assert!(rendered.contains("srx_gateway_upstream_latency_ms_count 5\n"));
     }
 }
