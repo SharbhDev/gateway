@@ -1,2 +1,5 @@
-# Authorized SSH signing keys for SharbhDev verification.
+# Authorized SSH signing keys for Sharbh release SHA256SUMS.sig verification.
+# Verify with: ssh-keygen -Y verify -f .srx/allowed_signers -I sarvex@sharbh -n file -s SHA256SUMS.sig < SHA256SUMS
 sarvex@sharbh,sarvex.jatasra@gmail.com namespaces="file,git" ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIEho9NXaCEGrhxrVVn6V+h+SkdGWmdD835KFNn+YcHVp
+sarvex@sharbh,sarvex@shulni,sarvex@prangri namespaces="file" ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIO6oLQQzoAkKedvVeYW6dK36F9UdaPZOJvqZ/GTLkWwu
+sarvex@sharbh,sarvex.jatasra@gmail.com namespaces="file,git" ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIGcKMrbhsbiPIB+ldrxoVjnPuZPPqbSfPUMksLO7VSTk
