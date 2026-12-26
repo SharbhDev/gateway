@@ -40,11 +40,13 @@ fn is_invisible_or_bidi(c: char) -> bool {
     matches!(
         c,
         '\u{061C}'
+            | '\u{115F}'..='\u{1160}'
             | '\u{200B}'..='\u{200F}'
-            | '\u{202A}'..='\u{202E}'
-            | '\u{2060}'..='\u{2064}'
-            | '\u{2066}'..='\u{2069}'
+            | '\u{2028}'..='\u{202E}'
+            | '\u{2060}'..='\u{206F}'
+            | '\u{3164}'
             | '\u{FEFF}'
+            | '\u{FFA0}'
             | '\u{E0000}'..='\u{E007F}'
     )
 }
@@ -64,14 +66,21 @@ fn escape_label_value(raw: &str) -> String {
 }
 
 impl GatewayMetrics {
-    /// Increments a counter by `1` using relaxed ordering.
+    /// Increments a counter by `1` using relaxed saturating arithmetic.
     pub fn inc(&self, counter: &AtomicU64) {
-        counter.fetch_add(1, Ordering::Relaxed);
+        self.add(counter, 1);
     }
 
-    /// Adds `delta` to a counter using relaxed ordering.
+    /// Adds `delta` to a counter using relaxed saturating arithmetic so counters never wrap.
     pub fn add(&self, counter: &AtomicU64, delta: u64) {
-        counter.fetch_add(delta, Ordering::Relaxed);
+        let mut cur = counter.load(Ordering::Relaxed);
+        loop {
+            let next = cur.saturating_add(delta);
+            match counter.compare_exchange_weak(cur, next, Ordering::Relaxed, Ordering::Relaxed) {
+                Ok(_) => break,
+                Err(actual) => cur = actual,
+            }
+        }
     }
 
     /// Records one upstream response-head latency observation in milliseconds.
@@ -340,6 +349,28 @@ mod tests {
         assert_eq!(
             escape_label_value("prov\u{200B}\u{FEFF}\u{E0061}ok"),
             "provok"
+        );
+        assert_eq!(
+            escape_label_value("prov\u{2028}\u{2029}\u{206A}\u{3164}ok"),
+            "provok"
+        );
+    }
+
+    #[test]
+    fn counters_saturate_at_u64_max_instead_of_wrapping() {
+        let metrics = GatewayMetrics::default();
+        metrics
+            .metered_billed_micros_total
+            .store(u64::MAX - 5, Ordering::Relaxed);
+        metrics.add(&metrics.metered_billed_micros_total, 20);
+        assert_eq!(
+            metrics.metered_billed_micros_total.load(Ordering::Relaxed),
+            u64::MAX
+        );
+        metrics.inc(&metrics.metered_billed_micros_total);
+        assert_eq!(
+            metrics.metered_billed_micros_total.load(Ordering::Relaxed),
+            u64::MAX
         );
     }
 
