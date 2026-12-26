@@ -51,7 +51,7 @@ jobs:
           fi
 
   provenance:
-    uses: SharbhDev/.github/.github/workflows/reusable-provenance.yml@60f94c3b86e02cbf44efe76e8b26c6605d9ef1ba # reusable-provenance
+    uses: SharbhDev/.github/.github/workflows/reusable-provenance.yml@ffc26e74fa6d570e52529342db88d10bce91585e # reusable-provenance
     with:
       run_cargo_deny: true
       deny_config: deny.toml
