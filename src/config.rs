@@ -192,10 +192,14 @@ fn is_safe_config_identifier(s: &str) -> bool {
                 || matches!(
                     c,
                     '\u{061C}'
+                        | '\u{115F}'..='\u{1160}'
                         | '\u{200B}'..='\u{200F}'
-                        | '\u{202A}'..='\u{202E}'
-                        | '\u{2060}'..='\u{2069}'
+                        | '\u{2028}'..='\u{202E}'
+                        | '\u{2060}'..='\u{206F}'
+                        | '\u{3164}'
                         | '\u{FEFF}'
+                        | '\u{FFA0}'
+                        | '\u{E0000}'..='\u{E007F}'
                 )
         })
 }
@@ -431,6 +435,25 @@ pub fn load_gateway_runtime_with_env<F>(
 where
     F: Fn(&str) -> Option<String>,
 {
+    let (listen, cfg, canary, _tiers) = load_gateway_runtime_inner(path, env_lookup)?;
+    Ok((listen, cfg, canary))
+}
+
+fn load_gateway_runtime_inner<F>(
+    path: &Path,
+    env_lookup: F,
+) -> Result<
+    (
+        SocketAddr,
+        GatewayConfig,
+        Option<CanaryScheduleConfig>,
+        BTreeSet<RiskTier>,
+    ),
+    GatewayConfigError,
+>
+where
+    F: Fn(&str) -> Option<String>,
+{
     let raw_bytes = read_regular_file_capped(path, MAX_CONFIG_FILE_BYTES, false)?;
     let raw = String::from_utf8(raw_bytes).map_err(|e| GatewayConfigError::Parse {
         detail: format!("config file is not valid UTF-8: {e}"),
@@ -570,7 +593,9 @@ where
     };
     let mut seen_ids = BTreeSet::new();
     let mut seen_key_hashes: BTreeSet<[u8; 32]> = BTreeSet::new();
+    let mut tenant_tiers: BTreeSet<RiskTier> = BTreeSet::new();
     for entry in &file_cfg.tenants {
+        tenant_tiers.insert(entry.risk_tier);
         if !is_safe_config_identifier(&entry.tenant_id) {
             return Err(GatewayConfigError::InvalidTenantToken {
                 tenant_id: entry.tenant_id.clone(),
@@ -672,10 +697,10 @@ where
         let mut allowed_models = Vec::with_capacity(entry.allowed_models.len());
         for raw_model in &entry.allowed_models {
             let trimmed = raw_model.trim();
-            if trimmed.is_empty() {
+            if !is_safe_config_identifier(trimmed) {
                 return Err(GatewayConfigError::InvalidConfig {
                     detail: format!(
-                        "tenant '{}' allowed_models entries must not be empty",
+                        "tenant '{}' allowed_models entries must be non-empty and free of control/invisible chars",
                         entry.tenant_id
                     ),
                 });
@@ -703,16 +728,28 @@ where
                 tier: canary.risk_tier,
             });
         }
-        let _ = decode_hex_32(
+        let expected_hash = decode_hex_32(
             &canary.expected_canonical_sha256,
             "canary.expected_canonical_sha256",
         )?;
-        if canary.probe_id.trim().is_empty()
-            || canary.model_id.trim().is_empty()
+        if expected_hash == [0u8; 32] {
+            return Err(GatewayConfigError::InvalidHexSeed {
+                field: "canary.expected_canonical_sha256",
+            });
+        }
+        if canary.interval_secs == 0 {
+            return Err(GatewayConfigError::InvalidConfig {
+                detail: "canary.interval_secs must be >= 1".to_owned(),
+            });
+        }
+        if !is_safe_config_identifier(canary.probe_id.trim())
+            || !is_safe_config_identifier(canary.model_id.trim())
             || canary.prompt.trim().is_empty()
         {
             return Err(GatewayConfigError::InvalidConfig {
-                detail: "canary probe_id, model_id, and prompt must not be empty".to_owned(),
+                detail:
+                    "canary probe_id, model_id, and prompt must be non-empty without control/invisible chars"
+                        .to_owned(),
             });
         }
     }
@@ -773,10 +810,10 @@ where
         for (from_model, to_model) in &entry.model_map {
             let from_trimmed = from_model.trim();
             let to_trimmed = to_model.trim();
-            if from_trimmed.is_empty() || to_trimmed.is_empty() {
+            if !is_safe_config_identifier(from_trimmed) || !is_safe_config_identifier(to_trimmed) {
                 return Err(GatewayConfigError::InvalidConfig {
                     detail: format!(
-                        "fallback upstream '{prov}' model_map keys and values must not be empty"
+                        "fallback upstream '{prov}' model_map keys and values must be non-empty without control/invisible chars"
                     ),
                 });
             }
@@ -793,9 +830,10 @@ where
     let model_prices = ModelPriceTable::new();
     for (raw_model, price) in &file_cfg.model_prices {
         let trimmed = raw_model.trim();
-        if trimmed.is_empty() {
+        if !is_safe_config_identifier(trimmed) {
             return Err(GatewayConfigError::InvalidConfig {
-                detail: "model_prices keys must not be empty".to_owned(),
+                detail: "model_prices keys must be non-empty without control/invisible chars"
+                    .to_owned(),
             });
         }
         model_prices.insert(trimmed, *price);
@@ -822,7 +860,7 @@ where
         in_price_per_mtok_micros: file_cfg.in_price_per_mtok_micros,
         out_price_per_mtok_micros: file_cfg.out_price_per_mtok_micros,
     };
-    Ok((listen, cfg, file_cfg.canary))
+    Ok((listen, cfg, file_cfg.canary, tenant_tiers))
 }
 
 /// Validates `path` and atomically reloads tenant auth records, model allowlists, and model prices.
@@ -835,13 +873,20 @@ pub fn reload_live_policy_with_env<F>(
 where
     F: Fn(&str) -> Option<String>,
 {
-    let (_listen, new_cfg, _canary) = match load_gateway_runtime_with_env(path, env_lookup) {
-        Ok(triple) => triple,
-        Err(err) => {
+    let (_listen, new_cfg, _canary, reloaded_tiers) =
+        match load_gateway_runtime_inner(path, env_lookup) {
+            Ok(quad) => quad,
+            Err(err) => {
+                cfg.metrics.inc(&cfg.metrics.config_reloads_failed_total);
+                return Err(err);
+            }
+        };
+    for tier in reloaded_tiers {
+        if cfg.key_shards.key_for(tier).is_none() {
             cfg.metrics.inc(&cfg.metrics.config_reloads_failed_total);
-            return Err(err);
+            return Err(GatewayConfigError::MissingUpstreamShard { tier });
         }
-    };
+    }
     let balances = match new_cfg.metered.export_balances() {
         Ok(b) => b,
         Err(err) => {
@@ -913,6 +958,39 @@ fn encode_hex_lower(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
+fn ensure_no_symlink_existing_ancestor(dir: &Path) -> Result<(), GatewayConfigError> {
+    let mut cur = Some(dir);
+    while let Some(p) = cur {
+        if p.as_os_str().is_empty() {
+            break;
+        }
+        match fs::symlink_metadata(p) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() {
+                    return Err(GatewayConfigError::SymlinkRejected {
+                        path: p.display().to_string(),
+                    });
+                }
+                if !meta.file_type().is_dir() {
+                    return Err(GatewayConfigError::Io {
+                        path: p.display().to_string(),
+                        detail: "output parent must be a real directory".to_owned(),
+                    });
+                }
+                return Ok(());
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => cur = p.parent(),
+            Err(e) => {
+                return Err(GatewayConfigError::Io {
+                    path: p.display().to_string(),
+                    detail: e.to_string(),
+                });
+            }
+        }
+    }
+    Ok(())
+}
+
 fn write_private_secret_file(
     path: &Path,
     bytes: &[u8],
@@ -956,6 +1034,7 @@ fn write_private_secret_file(
             }
         }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            ensure_no_symlink_existing_ancestor(parent)?;
             fs::create_dir_all(parent).map_err(|err| GatewayConfigError::Io {
                 path: parent.display().to_string(),
                 detail: err.to_string(),
@@ -1314,6 +1393,108 @@ mod tests {
             )
             .is_err()
         );
+
+        // Unicode Tag / line-separator / Hangul filler in model names and canary fields rejected.
+        let mut bad_model = base_cfg();
+        bad_model.tenants[0].allowed_models = vec!["gpt-4\u{E0061}".to_owned()];
+        write_cfg(&bad_model);
+        assert!(
+            load_gateway_runtime_with_env(
+                &cfg_path,
+                env_map(&valid_seed, "0123456789abcdef-secret", "sk_live_ok"),
+            )
+            .is_err()
+        );
+
+        let mut bad_canary = base_cfg();
+        bad_canary.canary = Some(CanaryScheduleConfig {
+            enabled: true,
+            interval_secs: 0,
+            risk_tier: RiskTier::Vetted,
+            probe_id: "p1".to_owned(),
+            model_id: "m1".to_owned(),
+            prompt: "ping".to_owned(),
+            required_json_keys: vec![],
+            expected_canonical_sha256: valid_hash.clone(),
+        });
+        write_cfg(&bad_canary);
+        assert!(
+            load_gateway_runtime_with_env(
+                &cfg_path,
+                env_map(&valid_seed, "0123456789abcdef-secret", "sk_live_ok"),
+            )
+            .is_err()
+        );
+
+        let mut zero_canary = base_cfg();
+        zero_canary.canary = Some(CanaryScheduleConfig {
+            enabled: true,
+            interval_secs: 60,
+            risk_tier: RiskTier::Vetted,
+            probe_id: "p1".to_owned(),
+            model_id: "m1".to_owned(),
+            prompt: "ping".to_owned(),
+            required_json_keys: vec![],
+            expected_canonical_sha256: zero_seed.clone(),
+        });
+        write_cfg(&zero_canary);
+        assert!(
+            load_gateway_runtime_with_env(
+                &cfg_path,
+                env_map(&valid_seed, "0123456789abcdef-secret", "sk_live_ok"),
+            )
+            .is_err()
+        );
+
+        // Live reload fails closed if a reloaded tenant requires a RiskTier absent from live key_shards.
+        let live_cfg = Arc::new(loaded);
+        let mut reload_new_tier = base_cfg();
+        reload_new_tier
+            .upstream_shards
+            .insert(RiskTier::Quarantine, "GW_SHARD_QUAR".to_owned());
+        reload_new_tier.tenants.push(TenantFileEntry {
+            tenant_id: "t-quar".to_owned(),
+            key_sha256: Some("bb".repeat(32)),
+            token_env: None,
+            mode: GatewayMode::Metered,
+            risk_tier: RiskTier::Quarantine,
+            zdr_contract_id: "dpa-quar".to_owned(),
+            initial_credit_micros: 100,
+            max_rpm: None,
+            max_tpm: None,
+            allowed_models: vec![],
+        });
+        write_cfg(&reload_new_tier);
+        let reload_res = reload_live_policy_with_env(&live_cfg, &cfg_path, |k| match k {
+            "GW_SK" => Some(valid_seed.clone()),
+            "GW_HMAC" => Some("0123456789abcdef-secret".to_owned()),
+            "GW_SHARD" => Some("sk_live_ok".to_owned()),
+            "GW_SHARD_QUAR" => Some("sk_live_quar".to_owned()),
+            _ => None,
+        });
+        assert!(matches!(
+            reload_res,
+            Err(GatewayConfigError::MissingUpstreamShard {
+                tier: RiskTier::Quarantine
+            })
+        ));
+
+        #[cfg(unix)]
+        {
+            let real_sub = dir.join("real_sub");
+            if let Err(e) = fs::create_dir_all(&real_sub) {
+                panic!("mkdir failed: {e}");
+            }
+            let link_sub = dir.join("link_sub");
+            if let Err(e) = std::os::unix::fs::symlink(&real_sub, &link_sub) {
+                panic!("symlink failed: {e}");
+            }
+            assert!(matches!(
+                generate_signing_key_file(&link_sub.join("deep").join("signing.key"), false),
+                Err(GatewayConfigError::SymlinkRejected { .. })
+            ));
+            assert!(!real_sub.join("deep").exists());
+        }
 
         let _ = fs::remove_dir_all(&dir);
     }
