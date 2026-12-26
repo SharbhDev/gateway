@@ -619,17 +619,9 @@ impl PackLedger {
             .events
             .retain(|(ts, _)| is_within_pack_window(*ts, now_secs));
         if tenant.events.len() >= MAX_PACK_EVENTS_PER_TENANT {
-            let total: u64 = tenant
-                .events
-                .iter()
-                .fold(0u64, |acc, &(_, m)| acc.saturating_add(m));
-            tenant.events.clear();
-            tenant
-                .events
-                .push((now_secs, total.saturating_add(weighted_micros)));
-        } else {
-            tenant.events.push((now_secs, weighted_micros));
+            compact_pack_events(&mut tenant.events, now_secs);
         }
+        tenant.events.push((now_secs, weighted_micros));
         Ok(self.compute_status(tenant, now_secs))
     }
 
@@ -674,9 +666,7 @@ impl PackLedger {
                 .filter(|(ts, _)| is_within_pack_window(*ts, now_secs))
                 .collect();
             if kept.len() > MAX_PACK_EVENTS_PER_TENANT {
-                let total: u64 = kept.iter().fold(0u64, |acc, &(_, m)| acc.saturating_add(m));
-                kept.clear();
-                kept.push((now_secs, total));
+                compact_pack_events(&mut kept, now_secs);
             }
             if !kept.is_empty() {
                 st.tenants.insert(
@@ -749,19 +739,26 @@ impl PackLedger {
         } else {
             QuotaBackpressureState::Green
         };
-        let (limit_kind, remaining_micros, reset_at_secs) = if ratio_h5 >= ratio_30d {
-            (
-                QuotaWindowKind::Rolling5h,
-                self.caps.rolling_5h_micros.saturating_sub(h5_used),
-                now_secs.saturating_add(WINDOW_5H_SECS),
-            )
-        } else {
-            (
-                QuotaWindowKind::Rolling30d,
-                self.caps.rolling_30d_micros.saturating_sub(d30_used),
-                now_secs.saturating_add(WINDOW_30D_SECS),
-            )
-        };
+        let (limit_kind, remaining_micros, reset_at_secs) =
+            if ratio_burst > ratio_h5 && ratio_burst > ratio_30d {
+                (
+                    QuotaWindowKind::Burst,
+                    self.caps.burst_micros.saturating_sub(burst_used),
+                    now_secs.saturating_add(WINDOW_BURST_SECS),
+                )
+            } else if ratio_h5 >= ratio_30d {
+                (
+                    QuotaWindowKind::Rolling5h,
+                    self.caps.rolling_5h_micros.saturating_sub(h5_used),
+                    now_secs.saturating_add(WINDOW_5H_SECS),
+                )
+            } else {
+                (
+                    QuotaWindowKind::Rolling30d,
+                    self.caps.rolling_30d_micros.saturating_sub(d30_used),
+                    now_secs.saturating_add(WINDOW_30D_SECS),
+                )
+            };
         PackQuotaStatus {
             state,
             remaining_micros,
@@ -784,6 +781,22 @@ impl Drop for StreamSlotGuard {
         {
             tenant.active_streams = tenant.active_streams.saturating_sub(1);
         }
+    }
+}
+
+fn compact_pack_events(events: &mut Vec<(i64, u64)>, now_secs: i64) {
+    let (burst, h5, d30) = sum_windows(events, now_secs);
+    events.clear();
+    let only_30d = d30.saturating_sub(h5);
+    if only_30d > 0 {
+        events.push((now_secs.saturating_sub(WINDOW_5H_SECS), only_30d));
+    }
+    let only_5h = h5.saturating_sub(burst);
+    if only_5h > 0 {
+        events.push((now_secs.saturating_sub(WINDOW_BURST_SECS), only_5h));
+    }
+    if burst > 0 {
+        events.push((now_secs, burst));
     }
 }
 
@@ -828,6 +841,26 @@ pub struct BillingLedgerSnapshot {
     pub pack_events: BTreeMap<String, Vec<(i64, u64)>>,
 }
 
+fn ensure_no_symlink_existing_ancestor(dir: &Path) -> Result<(), String> {
+    let mut cur = Some(dir);
+    while let Some(p) = cur {
+        if p.as_os_str().is_empty() {
+            break;
+        }
+        match fs::symlink_metadata(p) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+                    return Err("billing snapshot parent must be a regular directory".to_owned());
+                }
+                return Ok(());
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => cur = p.parent(),
+            Err(e) => return Err(format!("cannot stat billing snapshot parent: {e}")),
+        }
+    }
+    Ok(())
+}
+
 /// Atomically persists `metered` balances and `pack` 30-day events to `path` (`0600` on Unix).
 pub fn save_billing_snapshot_atomic(
     path: &Path,
@@ -854,6 +887,7 @@ pub fn save_billing_snapshot_atomic(
             }
         }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            ensure_no_symlink_existing_ancestor(parent)?;
             fs::create_dir_all(parent)
                 .map_err(|err| format!("cannot create billing snapshot parent: {err}"))?;
             let pmeta = fs::symlink_metadata(parent)
@@ -1249,5 +1283,70 @@ mod tests {
             .map(|m| m.get("t1").map_or(0, VecDeque::len))
             .unwrap_or(usize::MAX);
         assert_eq!(len, 0);
+    }
+
+    #[test]
+    fn pack_compute_status_reports_burst_when_burst_is_tightest_and_compaction_preserves_windows() {
+        let pack = PackLedger::new(PackCaps {
+            burst_micros: 500,
+            rolling_5h_micros: 2_500,
+            rolling_30d_micros: 20_000,
+            max_concurrent_streams: 2,
+        });
+        let st = pack
+            .record_usage("t1", 450, 100_000)
+            .unwrap_or_else(|e| panic!("record_usage failed: {e}"));
+        assert_eq!(st.state, QuotaBackpressureState::Amber);
+        assert_eq!(st.limit_kind, QuotaWindowKind::Burst);
+        assert_eq!(st.remaining_micros, 50);
+        assert_eq!(st.reset_at_secs, 100_000 + WINDOW_BURST_SECS);
+
+        // Compacting > MAX_PACK_EVENTS_PER_TENANT 30d-old events must not inflate burst or 5h.
+        let now = 2_000_000i64;
+        let mut events = vec![(now - WINDOW_5H_SECS - 10, 1u64); MAX_PACK_EVENTS_PER_TENANT + 5];
+        events.push((now - WINDOW_BURST_SECS - 5, 200));
+        events.push((now - 10, 50));
+        let before = sum_windows(&events, now);
+        compact_pack_events(&mut events, now);
+        assert!(events.len() <= 3);
+        let after = sum_windows(&events, now);
+        assert_eq!(before, after);
+        assert_eq!(after.0, 50);
+        assert_eq!(after.1, 250);
+        assert_eq!(after.2, 250 + (MAX_PACK_EVENTS_PER_TENANT as u64) + 5);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn billing_snapshot_rejects_nested_symlink_ancestor_before_mkdir() {
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
+        let dir = std::env::temp_dir().join(format!(
+            "srx-gateway-billing-anc-{}-{stamp}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let real_target = dir.join("real_target");
+        if let Err(e) = fs::create_dir_all(&real_target) {
+            panic!("mkdir failed: {e}");
+        }
+        let link_dir = dir.join("link_dir");
+        if let Err(e) = std::os::unix::fs::symlink(&real_target, &link_dir) {
+            panic!("symlink failed: {e}");
+        }
+        let metered = MeteredLedger::new();
+        let pack = PackLedger::new(PackCaps::default());
+        assert!(
+            save_billing_snapshot_atomic(
+                &link_dir.join("nested").join("billing.json"),
+                &metered,
+                &pack,
+                1_000,
+            )
+            .is_err()
+        );
+        assert!(!real_target.join("nested").exists());
+        let _ = fs::remove_dir_all(&dir);
     }
 }
