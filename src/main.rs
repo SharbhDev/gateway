@@ -28,8 +28,26 @@ fn print_help() {
     println!("  srx-gateway tenant-keygen --out <path> [--force]");
 }
 
+fn is_invisible_or_bidi(c: char) -> bool {
+    matches!(
+        c,
+        '\u{061C}'
+            | '\u{115F}'..='\u{1160}'
+            | '\u{200B}'..='\u{200F}'
+            | '\u{2028}'..='\u{202E}'
+            | '\u{2060}'..='\u{206F}'
+            | '\u{3164}'
+            | '\u{FEFF}'
+            | '\u{FFA0}'
+            | '\u{E0000}'..='\u{E007F}'
+    )
+}
+
 fn is_valid_cli_path(raw: &str) -> bool {
-    !raw.is_empty() && !raw.chars().any(char::is_control)
+    !raw.trim().is_empty()
+        && !raw
+            .chars()
+            .any(|c| c.is_control() || is_invisible_or_bidi(c))
 }
 
 fn parse_config_arg(args: &mut impl Iterator<Item = String>) -> Result<PathBuf, String> {
@@ -71,7 +89,12 @@ fn parse_out_args(args: &mut impl Iterator<Item = String>) -> Result<(PathBuf, b
                 }
                 out_path = Some(PathBuf::from(raw));
             }
-            "--force" => force = true,
+            "--force" => {
+                if force {
+                    return Err("duplicate --force argument".to_owned());
+                }
+                force = true;
+            }
             other => return Err(format!("unknown argument '{other}'")),
         }
     }
@@ -353,7 +376,10 @@ mod tests {
             parse_config_arg(&mut to_iter(&["--config", "a.toml", "--config", "b.toml"])).is_err()
         );
         assert!(parse_config_arg(&mut to_iter(&["--config", ""])).is_err());
+        assert!(parse_config_arg(&mut to_iter(&["--config", "   "])).is_err());
         assert!(parse_config_arg(&mut to_iter(&["--config", "a\nb.toml"])).is_err());
+        assert!(parse_config_arg(&mut to_iter(&["--config", "a\u{202E}b.toml"])).is_err());
+        assert!(parse_config_arg(&mut to_iter(&["--config", "a\u{E0061}b.toml"])).is_err());
         assert!(parse_config_arg(&mut to_iter(&["--config"])).is_err());
         assert!(parse_config_arg(&mut to_iter(&[])).is_err());
     }
@@ -365,8 +391,11 @@ mod tests {
             Ok((PathBuf::from("k.hex"), true))
         );
         assert!(parse_out_args(&mut to_iter(&["--out", "a.hex", "--out", "b.hex"])).is_err());
+        assert!(parse_out_args(&mut to_iter(&["--out", "a.hex", "--force", "--force"])).is_err());
         assert!(parse_out_args(&mut to_iter(&["--out", ""])).is_err());
+        assert!(parse_out_args(&mut to_iter(&["--out", "  "])).is_err());
         assert!(parse_out_args(&mut to_iter(&["--out", "a\0b.hex"])).is_err());
+        assert!(parse_out_args(&mut to_iter(&["--out", "a\u{2028}b.hex"])).is_err());
         assert!(parse_out_args(&mut to_iter(&["--out"])).is_err());
         assert!(parse_out_args(&mut to_iter(&["--force"])).is_err());
     }
